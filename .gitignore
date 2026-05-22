@@ -38,3 +38,6 @@ deployment/src/core/decider/decider_logs/
 deployment/**/ros2_frequency_log_*/
 decider_logs/
 ros2_frequency_log_*/
+runs/
+wandb/
+*.pkl

@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 """Full training driver — env + policy + PPO.
 
+Supports data-parallel multi-GPU via ``jax.pmap`` (auto-detected from
+``jax.local_device_count()``). ``--num-envs`` is interpreted as the *global*
+env count and is split evenly across the local devices, so the per-device
+rollout shape is ``(num_steps, num_envs // n_gpus, ...)``.
+
+W&B logging is on by default (``--wandb-mode online``); pass
+``--wandb-mode disabled`` for headless smoke tests.
+
 Usage:
-    /usr/bin/python3 scripts/train.py --num-envs 1024 --total-timesteps 5000000
+    python scripts/train.py --num-envs 1024 --total-timesteps 5000000
 
 The entire env+policy+PPO update is fused into one ``lax.scan`` JIT program
 that runs entirely on GPU. CPU is only used for initial compilation, logging,
@@ -37,7 +45,8 @@ from training.ppo import PPOConfig, make_train
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--num-envs', type=int, default=1024)
+    ap.add_argument('--num-envs', type=int, default=1024,
+                    help='GLOBAL number of parallel envs; split evenly across local GPUs.')
     ap.add_argument('--num-steps', type=int, default=30, help='rollout length per update')
     ap.add_argument('--ppo-epoch', type=int, default=5)
     ap.add_argument('--num-mini-batch', type=int, default=8)
@@ -55,7 +64,24 @@ def main():
     ap.add_argument('--output', type=str, default='runs',
                     help='dir for checkpoint + log. Will create subdir by timestamp.')
     ap.add_argument('--log-interval', type=int, default=10, help='print every N updates')
+    # W&B
+    ap.add_argument('--wandb-project', type=str, default='human-following-jax')
+    ap.add_argument('--wandb-entity', type=str, default=None)
+    ap.add_argument('--wandb-run-name', type=str, default=None)
+    ap.add_argument('--wandb-mode', type=str, default='online',
+                    choices=['online', 'offline', 'disabled'])
+    ap.add_argument('--wandb-tags', type=str, nargs='*', default=None)
     args = ap.parse_args()
+
+    # ---- Multi-GPU layout (data-parallel) ----
+    n_devices = jax.local_device_count()
+    if args.num_envs % n_devices != 0:
+        raise SystemExit(
+            f'--num-envs={args.num_envs} not divisible by {n_devices} local GPUs.'
+        )
+    local_num_envs = args.num_envs // n_devices
+    print(f'[train] {n_devices} GPUs detected | global num_envs={args.num_envs} '
+          f'(local={local_num_envs}/device)')
 
     # ---- Configs ----
     env_cfg = EnvConfig(
@@ -68,8 +94,9 @@ def main():
     ogm_cfg = OgmConfig()
     human_cfg = HumanConfig()
 
+    # PPOConfig's num_envs is per-device — that's what scan/rollout shapes use.
     ppo_cfg = PPOConfig(
-        num_envs=args.num_envs,
+        num_envs=local_num_envs,
         num_steps=args.num_steps,
         total_timesteps=args.total_timesteps,
         ppo_epoch=args.ppo_epoch,
@@ -88,7 +115,28 @@ def main():
         json.dump(vars(args), f, indent=2)
     print(f'[train] output → {out_dir}')
 
-    # ---- Vmapped env fns ----
+    # ---- W&B init ----
+    import wandb
+    wandb_cfg = vars(args).copy()
+    wandb_cfg.update({
+        'n_gpus': n_devices,
+        'local_num_envs': local_num_envs,
+        'global_num_envs': args.num_envs,
+        'jax_version': jax.__version__,
+        'gpu_devices': [str(d) for d in jax.local_devices()],
+    })
+    wandb_run = wandb.init(
+        project=args.wandb_project,
+        entity=args.wandb_entity,
+        name=args.wandb_run_name,
+        mode=args.wandb_mode,
+        tags=args.wandb_tags,
+        config=wandb_cfg,
+        dir=str(out_dir),
+    )
+    print(f'[train] wandb mode={args.wandb_mode} run={wandb_run.url if wandb_run else "(none)"}')
+
+    # ---- Vmapped env fns (per-device) ----
     @jax.jit
     def env_reset_v(keys):
         return jax.vmap(env_reset, in_axes=(0, None, None, None, None))(
@@ -112,38 +160,68 @@ def main():
     params = model.init(k_init, dummy)
     n_params = sum(p.size for p in jax.tree_util.tree_leaves(params))
     print(f'[train] policy params: {n_params:,}')
+    wandb.config.update({'policy_params': int(n_params)}, allow_val_change=True)
 
-    # Adapter so PPO sees apply_fn(params, obs) only
     def apply_fn(params, obs):
         v, m, ls = model.apply(params, obs)
         return v, m, ls
 
-    # Wrap env_step_v to match PPO's expected signature (state, keys, action) — same already
     def env_step_for_ppo(state, keys, actions):
         new_state, obs, rew, done, info = env_step_v(state, keys, actions)
         return new_state, obs, rew, done, info
 
-    train_fn, optimizer = make_train(env_reset_v, env_step_for_ppo, apply_fn, ppo_cfg)
-    train_jit = jax.jit(train_fn, static_argnames=('n_updates',))
+    # ---- Build pmap'd train_fn ----
+    use_pmap = n_devices > 1
+    axis_name = 'devices' if use_pmap else None
+    train_fn, optimizer = make_train(
+        env_reset_v, env_step_for_ppo, apply_fn, ppo_cfg, axis_name=axis_name,
+    )
+    if use_pmap:
+        train_step = jax.pmap(train_fn, axis_name=axis_name,
+                              static_broadcasted_argnums=(4,))
+    else:
+        train_step = jax.jit(train_fn, static_argnames=('n_updates',))
 
-    # ---- Initial reset ----
+    # ---- Initial reset across all local envs ----
     key, k_reset = jax.random.split(key)
     keys = jax.random.split(k_reset, args.num_envs)
     state, obs = env_reset_v(keys)
-    print(f'[train] initial state ready, num_envs={args.num_envs}')
+    # Reshape (num_envs, ...) → (n_devices, local_num_envs, ...) for pmap
+    if use_pmap:
+        def _shard(x):
+            return x.reshape(n_devices, local_num_envs, *x.shape[1:])
+        state = jax.tree_util.tree_map(_shard, state)
+        obs = jax.tree_util.tree_map(_shard, obs)
+        # Replicate params across devices. JAX 0.10 removed
+        # `device_put_replicated`; we broadcast on the host with a leading device
+        # axis, and pmap will scatter it to each local device on first call.
+        def _replicate(x):
+            return jnp.broadcast_to(x, (n_devices,) + x.shape)
+        params = jax.tree_util.tree_map(_replicate, params)
+    print(f'[train] initial state ready '
+          f'({"sharded across "+str(n_devices)+" devices" if use_pmap else "single device"})')
 
     # ---- Train! ----
-    steps_per_update = args.num_envs * args.num_steps
+    steps_per_update = args.num_envs * args.num_steps   # global env steps per update
     total_updates = args.total_timesteps // steps_per_update
-    print(f'[train] {total_updates} updates × {steps_per_update} env steps = {total_updates * steps_per_update:,} total')
+    print(f'[train] {total_updates} updates × {steps_per_update} env steps = '
+          f'{total_updates * steps_per_update:,} total')
+
+    def _make_run_keys(k):
+        """Produce a (n_devices,) array of PRNGKeys for one chunk."""
+        if use_pmap:
+            return jax.random.split(k, n_devices)
+        return k
 
     # Compile + run first update to measure warmup
     print('[train] compiling first update...')
     t0 = time.perf_counter()
-    final_params, hist = train_jit(params, state, obs, key, n_updates=1)
+    key, k_warm = jax.random.split(key)
+    final_params, hist = train_step(params, state, obs, _make_run_keys(k_warm), 1)
     jax.block_until_ready(hist[0])
     compile_time = time.perf_counter() - t0
     print(f'[train] first update + compile: {compile_time:.1f}s')
+    wandb.log({'compile_time_s': compile_time, 'update': 0})
 
     # Run remaining updates in chunks for logging
     chunk = args.log_interval
@@ -154,21 +232,29 @@ def main():
     update_idx = 1
     while n_remaining > 0:
         this = min(chunk, n_remaining)
-        # IMPORTANT: re-key each chunk so the rollout RNG advances
         key, k_run = jax.random.split(key)
         t_chunk = time.perf_counter()
-        params, hist = train_jit(params, state, obs, k_run, n_updates=this)
+        params, hist = train_step(params, state, obs, _make_run_keys(k_run), this)
         rewards, losses = hist
         jax.block_until_ready(rewards)
         dt = time.perf_counter() - t_chunk
         env_steps_done = this * steps_per_update
         sps = env_steps_done / dt
+        # rewards/losses shape: (n_devices, this) when pmap, (this,) when single
         mean_r = float(rewards.mean())
         mean_l = float(losses.mean())
         print(f'[train] update {update_idx:5d}-{update_idx+this-1:5d} | '
               f'rew={mean_r:+.3f} loss={mean_l:+.3f} | '
               f'{sps:.0f} env steps/sec | chunk {dt:.1f}s')
         log_rows.append((update_idx, mean_r, mean_l, sps))
+        wandb.log({
+            'reward/mean': mean_r,
+            'loss/mean': mean_l,
+            'perf/env_steps_per_sec': sps,
+            'perf/chunk_seconds': dt,
+            'update': update_idx + this - 1,
+            'env_steps': (update_idx + this - 1) * steps_per_update,
+        })
         update_idx += this
         n_remaining -= this
 
@@ -177,10 +263,18 @@ def main():
     print(f'\n[train] ===== DONE =====')
     print(f'[train] {total_updates} updates, {total_env_steps:,} env steps, {total_dt:.1f}s total')
     print(f'[train] effective throughput: {total_env_steps / total_dt:.0f} env steps/sec')
+    wandb.summary['total_env_steps'] = int(total_env_steps)
+    wandb.summary['total_time_s'] = float(total_dt)
+    wandb.summary['mean_throughput_sps'] = float(total_env_steps / total_dt)
 
-    # Save params + log
+    # Un-replicate params before pickling (all replicas hold identical values
+    # after pmean-synced training; take device-0 slice).
+    if use_pmap:
+        params_to_save = jax.tree_util.tree_map(lambda x: x[0], params)
+    else:
+        params_to_save = params
     with open(out_dir / 'params.pkl', 'wb') as f:
-        pickle.dump(params, f)
+        pickle.dump(jax.device_get(params_to_save), f)
     import csv
     with open(out_dir / 'log.csv', 'w', newline='') as f:
         w = csv.writer(f)
@@ -188,6 +282,15 @@ def main():
         w.writerows(log_rows)
     print(f'[train] saved params → {out_dir / "params.pkl"}')
     print(f'[train] saved log → {out_dir / "log.csv"}')
+
+    # Push final ckpt as a W&B artifact (skipped in disabled/offline modes to keep it cheap)
+    if args.wandb_mode == 'online':
+        art = wandb.Artifact(name=f'final-params-{ts}', type='model')
+        art.add_file(str(out_dir / 'params.pkl'))
+        art.add_file(str(out_dir / 'log.csv'))
+        art.add_file(str(out_dir / 'args.json'))
+        wandb.log_artifact(art)
+    wandb.finish()
 
 
 if __name__ == '__main__':

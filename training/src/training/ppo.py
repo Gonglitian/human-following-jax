@@ -19,7 +19,7 @@ Hyperparams default to match the original ``arguments.py``:
 
 from __future__ import annotations
 
-from typing import NamedTuple, Any
+from typing import NamedTuple, Any, Optional
 
 import jax
 import jax.numpy as jnp
@@ -178,28 +178,48 @@ def collect_rollout(env_step_fn, env_reset_fn, apply_fn, params, state, obs,
 
 
 # ----- Train step --------------------------------------------------------------
-def update_minibatch(opt_state, params, apply_fn, optimizer, batch, cfg):
-    """One gradient step on a minibatch."""
+def update_minibatch(opt_state, params, apply_fn, optimizer, batch, cfg,
+                     axis_name: Optional[str] = None):
+    """One gradient step on a minibatch.
+
+    If ``axis_name`` is set (data-parallel pmap), the per-device gradients are
+    all-reduced via ``jax.lax.pmean`` before the optimizer step, so every
+    replica applies the global mean gradient and stays bit-identical.
+    """
     obs, action, old_log_prob, advantage, ret, value_old = batch
     (loss, aux), grads = jax.value_and_grad(ppo_loss, has_aux=True)(
         params, apply_fn, obs, action, old_log_prob, advantage, ret, value_old, cfg
     )
+    if axis_name is not None:
+        grads = jax.lax.pmean(grads, axis_name=axis_name)
+        loss = jax.lax.pmean(loss, axis_name=axis_name)
     updates, opt_state = optimizer.update(grads, opt_state, params)
     params = optax.apply_updates(params, updates)
     return params, opt_state, loss, aux
 
 
-def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg, key):
+def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg, key,
+               axis_name: Optional[str] = None):
     """One PPO update phase: compute GAE then ppo_epoch × num_mini_batch grad steps.
 
     ``key`` seeds the per-epoch minibatch shuffle. Caller MUST advance the key
     each PPO update (was previously hard-coded ``PRNGKey(0)``).
+
+    If ``axis_name`` is set, advantages are normalized using the cross-device
+    mean/var (via pmean) so all replicas use the same normalization, and
+    gradients are all-reduced inside ``update_minibatch``.
     """
     advantages, returns = compute_gae(
         rollout.rewards, rollout.values, rollout.dones, last_value, cfg
     )
-    # Normalize advantages across all (T, B)
-    advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+    # Normalize advantages across all (T, B) — and across devices when pmap'd
+    if axis_name is not None:
+        adv_mean = jax.lax.pmean(advantages.mean(), axis_name)
+        adv_sqmean = jax.lax.pmean((advantages ** 2).mean(), axis_name)
+        adv_std = jnp.sqrt(jnp.maximum(adv_sqmean - adv_mean ** 2, 0.0))
+        advantages = (advantages - adv_mean) / (adv_std + 1e-8)
+    else:
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
     T, B = rollout.rewards.shape
     N = T * B
@@ -234,7 +254,8 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
                 values_flat[idx],
             )
             params, opt_state, loss, aux = update_minibatch(
-                opt_state, params, apply_fn, optimizer, batch, cfg
+                opt_state, params, apply_fn, optimizer, batch, cfg,
+                axis_name=axis_name,
             )
             return (params, opt_state), (loss, aux)
         (params, opt_state), out = jax.lax.scan(
@@ -249,11 +270,19 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
     return params, opt_state, losses.mean(), aux
 
 
-def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig):
+def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
+               axis_name: Optional[str] = None):
     """Build the full jitted train function.
 
     ``env_reset(keys)`` and ``env_step(state, keys, actions)`` should already
-    be vmapped + jitted by caller (over the batch of num_envs).
+    be vmapped + jitted by caller (over the batch of cfg.num_envs *per device*).
+
+    If ``axis_name`` is set, the returned train function is meant to be wrapped
+    in ``jax.pmap(train, axis_name=axis_name)`` for data-parallel training over
+    multiple devices: per-replica gradients are all-reduced inside
+    ``update_minibatch``, advantages are normalized with cross-device stats,
+    and the per-update (mean_reward, mean_loss) scalars are pmean'd so the
+    history returned by all replicas is identical.
 
     Returns a function ``train(init_params, init_state, init_obs, key, n_updates)``
     that runs n_updates rollout+update cycles and returns the final params +
@@ -276,9 +305,13 @@ def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig):
         # 3) PPO update — advance key so each update gets fresh minibatch shuffles
         key, k_upd = jax.random.split(key)
         params, opt_state, mean_loss, _aux = ppo_update(
-            params, opt_state, apply_fn, optimizer, rollout, last_value, cfg, k_upd
+            params, opt_state, apply_fn, optimizer, rollout, last_value, cfg, k_upd,
+            axis_name=axis_name,
         )
         mean_reward = rollout.rewards.mean()
+        if axis_name is not None:
+            mean_reward = jax.lax.pmean(mean_reward, axis_name)
+            mean_loss = jax.lax.pmean(mean_loss, axis_name)
         return (params, opt_state, state, obs, key), (mean_reward, mean_loss)
 
     def train(init_params, init_state, init_obs, key, n_updates):
