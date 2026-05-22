@@ -68,6 +68,23 @@ def sample_action(key, mean, log_std):
     return action, log_prob
 
 
+def gaussian_kl(mu_q, log_std_q, mu_p, log_std_p):
+    """KL(q || p) for diagonal Gaussians (per-sample, summed over action dims).
+
+    Closed form:
+        KL = Σᵢ [log(σ_p_i/σ_q_i) + (σ_q_i² + (μ_q_i - μ_p_i)²) / (2 σ_p_i²) - 0.5]
+
+    Inputs broadcast over leading batch dims; output has those dims minus the
+    last (action) axis. Used by stage-2 meta-policy distillation: q is the
+    meta policy's action distribution, p is the matching guiding policy's.
+    """
+    var_q = jnp.exp(2.0 * log_std_q)
+    var_p = jnp.exp(2.0 * log_std_p)
+    return ((log_std_p - log_std_q)
+            + (var_q + (mu_q - mu_p) ** 2) / (2.0 * var_p)
+            - 0.5).sum(axis=-1)
+
+
 # ----- GAE --------------------------------------------------------------------
 def compute_gae(rewards, values, dones, last_value, cfg: PPOConfig):
     """Generalised Advantage Estimation.
@@ -179,7 +196,8 @@ def collect_rollout(env_step_fn, env_reset_fn, apply_fn, params, state, obs,
 
 # ----- Train step --------------------------------------------------------------
 def update_minibatch(opt_state, params, apply_fn, optimizer, batch, cfg,
-                     axis_name: Optional[str] = None):
+                     axis_name: Optional[str] = None,
+                     kl_loss_fn=None, kl_weight: float = 0.0):
     """One gradient step on a minibatch.
 
     If ``axis_name`` is set (data-parallel pmap), the per-device gradients are
@@ -187,9 +205,18 @@ def update_minibatch(opt_state, params, apply_fn, optimizer, batch, cfg,
     replica applies the global mean gradient and stays bit-identical.
     """
     obs, action, old_log_prob, advantage, ret, value_old = batch
-    (loss, aux), grads = jax.value_and_grad(ppo_loss, has_aux=True)(
-        params, apply_fn, obs, action, old_log_prob, advantage, ret, value_old, cfg
-    )
+
+    # When kl_loss_fn is supplied (stage-2 meta + guiding distillation), the
+    # gradient of the total loss = PPO loss + kl_weight * KL goes back to
+    # `params` exactly once — combine inside one value_and_grad so the joint
+    # gradient is correct (rather than summing two separately computed grads).
+    def _total_loss(p):
+        l, aux = ppo_loss(p, apply_fn, obs, action, old_log_prob, advantage, ret, value_old, cfg)
+        if kl_loss_fn is not None and kl_weight > 0.0:
+            l = l + kl_weight * kl_loss_fn(p, obs)
+        return l, aux
+
+    (loss, aux), grads = jax.value_and_grad(_total_loss, has_aux=True)(params)
     if axis_name is not None:
         grads = jax.lax.pmean(grads, axis_name=axis_name)
         loss = jax.lax.pmean(loss, axis_name=axis_name)
@@ -199,7 +226,8 @@ def update_minibatch(opt_state, params, apply_fn, optimizer, batch, cfg,
 
 
 def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg, key,
-               axis_name: Optional[str] = None):
+               axis_name: Optional[str] = None,
+               kl_loss_fn=None, kl_weight: float = 0.0):
     """One PPO update phase: compute GAE then ppo_epoch × num_mini_batch grad steps.
 
     ``key`` seeds the per-epoch minibatch shuffle. Caller MUST advance the key
@@ -256,6 +284,7 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
             params, opt_state, loss, aux = update_minibatch(
                 opt_state, params, apply_fn, optimizer, batch, cfg,
                 axis_name=axis_name,
+                kl_loss_fn=kl_loss_fn, kl_weight=kl_weight,
             )
             return (params, opt_state), (loss, aux)
         (params, opt_state), out = jax.lax.scan(
@@ -271,7 +300,8 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
 
 
 def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
-               axis_name: Optional[str] = None):
+               axis_name: Optional[str] = None,
+               stacked_guiding_params=None, kl_weight: float = 0.0):
     """Build the full jitted train function.
 
     ``env_reset(keys)`` and ``env_step(state, keys, actions)`` should already
@@ -293,6 +323,37 @@ def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
         optax.adam(cfg.lr, eps=1e-5),
     )
 
+    # Stage-2 distillation: build a closure that, given current params + obs,
+    # computes KL(meta || guiding[pref_per_sample]) averaged over the
+    # minibatch. The 5 guiding policies are closure-captured as a stacked
+    # pytree (each leaf has a leading axis of size 5) and vmapped on every
+    # call. None when stacked_guiding_params is not provided, in which case
+    # the PPO loss is unchanged.
+    if stacked_guiding_params is not None and kl_weight > 0.0:
+        def _kl_loss_fn(params, obs):
+            # 1) Meta forward (current params under value_and_grad).
+            _, mu_m, log_std_m = apply_fn(params, obs)
+            # 2) Forward each of the 5 guiding policies (vmapped over the
+            #    stacked leading axis). out shapes: all_mu (5, B, A),
+            #    all_log_std (5, A) — log_std is per-policy (shared over batch).
+            def _one_guiding(gp):
+                _, mu, ls = apply_fn(gp, obs)
+                return mu, ls
+            all_mu, all_log_std = jax.vmap(_one_guiding)(stacked_guiding_params)
+            # 3) Gather the guiding distribution matching each sample's pref.
+            #    obs['following_preference'] is centred at 0 (range -2..+2);
+            #    shift by +2 to get idx 0..4 into the stacked axis.
+            pref_idx = (obs['following_preference']
+                        .reshape(-1)
+                        .astype(jnp.int32) + 2)
+            B = pref_idx.shape[0]
+            mu_g = all_mu[pref_idx, jnp.arange(B)]        # (B, A)
+            log_std_g = all_log_std[pref_idx]              # (B, A)
+            # 4) Mean KL across the minibatch.
+            return gaussian_kl(mu_m, log_std_m, mu_g, log_std_g).mean()
+    else:
+        _kl_loss_fn = None
+
     def train_one_update(carry, _):
         params, opt_state, state, obs, key = carry
         # 1) Collect rollout
@@ -307,6 +368,7 @@ def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
         params, opt_state, mean_loss, _aux = ppo_update(
             params, opt_state, apply_fn, optimizer, rollout, last_value, cfg, k_upd,
             axis_name=axis_name,
+            kl_loss_fn=_kl_loss_fn, kl_weight=kl_weight,
         )
         mean_reward = rollout.rewards.mean()
         if axis_name is not None:

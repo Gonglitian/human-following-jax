@@ -66,6 +66,28 @@ def main():
     ap.add_argument('--output', type=str, default='runs',
                     help='dir for checkpoint + log. Will create subdir by timestamp.')
     ap.add_argument('--log-interval', type=int, default=10, help='print every N updates')
+    # Stage-1 guiding-policy training: pin every env to a single preference
+    # idx (0..4) and turn on potential-based reward shaping so the policy
+    # gets a per-step gradient signal toward the matching desired distance.
+    # Stage-2 meta training: leave both at defaults (random pref, w=0) and
+    # rely on KL distillation against pre-trained guiding policies.
+    ap.add_argument('--fixed-preference', type=int, default=-1,
+                    help='If 0..4, pin every env to this preference index '
+                         '(stage-1 guiding-policy training). -1 = random (default).')
+    ap.add_argument('--potential-reward-weight', type=float, default=0.0,
+                    help='Coefficient on Ng-style potential-based shaping '
+                         '(stage-1: ~1.0 to teach distance keeping; '
+                         'stage-2: 0.0).')
+    # Stage-2 distillation: load 5 pre-trained guiding policies and add a
+    # KL(meta || guiding[pref_per_sample]) penalty to the PPO loss. The dir
+    # must contain {0,1,2,3,4}.pkl files matching the 5 preference indices.
+    ap.add_argument('--guiding-policies-dir', type=str, default=None,
+                    help='Directory containing 0.pkl..4.pkl guiding policies. '
+                         'When set with --kl-weight > 0, runs stage-2 meta '
+                         'distillation training. Default: None (plain PPO).')
+    ap.add_argument('--kl-weight', type=float, default=0.0,
+                    help='Weight of the KL distillation term in the PPO loss. '
+                         'Matches original PyTorch impl 0.01. 0 disables.')
     # W&B
     ap.add_argument('--wandb-project', type=str, default='human-following-jax')
     ap.add_argument('--wandb-entity', type=str, default=None)
@@ -91,6 +113,8 @@ def main():
         human_num=args.human_num,
         n_boxes=args.n_boxes,
         max_steps=args.max_steps,
+        fixed_pref_index=args.fixed_preference,
+        potential_reward_weight=args.potential_reward_weight,
     )
     lidar_cfg = LidarConfig(n_rays=args.n_rays)
     ogm_cfg = OgmConfig()
@@ -185,11 +209,36 @@ def main():
         new_state, obs, rew, done, info = env_step_v(state, keys, actions)
         return new_state, obs, rew, done, info
 
+    # ---- Optionally load + stack 5 guiding policies for stage-2 distillation ----
+    stacked_guiding_params = None
+    if args.guiding_policies_dir and args.kl_weight > 0.0:
+        gp_list = []
+        for idx in range(5):
+            gp_path = Path(args.guiding_policies_dir) / f'{idx}.pkl'
+            if not gp_path.exists():
+                raise SystemExit(
+                    f'Guiding policy missing: {gp_path}. Need all of '
+                    f'{{0,1,2,3,4}}.pkl in {args.guiding_policies_dir}.'
+                )
+            with open(gp_path, 'rb') as f:
+                gp_list.append(pickle.load(f))
+            print(f'[train] loaded guiding policy idx={idx} from {gp_path}')
+        # Stack the 5 pytrees along a new leading axis (each leaf gains a 5).
+        stacked_guiding_params = jax.tree_util.tree_map(
+            lambda *xs: jnp.stack(xs, axis=0), *gp_list,
+        )
+        wandb.config.update({'stage': 2, 'guiding_policies': 5}, allow_val_change=True)
+        print(f'[train] stage-2 distillation: kl_weight={args.kl_weight}')
+    else:
+        wandb.config.update({'stage': 1 if args.fixed_preference >= 0 else 0,
+                              'guiding_policies': 0}, allow_val_change=True)
+
     # ---- Build pmap'd train_fn ----
     use_pmap = n_devices > 1
     axis_name = 'devices' if use_pmap else None
     train_fn, optimizer = make_train(
         env_reset_v, env_step_for_ppo, apply_fn, ppo_cfg, axis_name=axis_name,
+        stacked_guiding_params=stacked_guiding_params, kl_weight=args.kl_weight,
     )
     if use_pmap:
         # static_broadcasted_argnums=(5,): n_updates is the 6th positional

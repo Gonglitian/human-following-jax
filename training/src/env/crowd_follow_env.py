@@ -68,6 +68,22 @@ class EnvConfig(NamedTuple):
     # Following preference: which discrete distance to follow at
     # -2: 1.37 | -1: 1.90 | 0: 2.29 | 1: 3.31 | 2: 3.80
     preference_dists: tuple = (1.37, 1.90, 2.29, 3.31, 3.80)
+    # Stage-1 (guiding-policy training): set fixed_pref_index ∈ {0,1,2,3,4}
+    # to force every reset to use the same preference idx. -1 = random
+    # sampling (default; matches the meta-training env).
+    fixed_pref_index: int = -1
+    # Stage-1 guiding-policy training: dense per-step distance penalty
+    #   reward += -w * |target_dist - desired_dist|
+    # that pulls the policy toward maintaining `desired_dist`. We chose the
+    # direct penalty over the original TASL repo's potential-based shaping
+    # (`F(s, s') = Φ(s') - Φ(s)` with Φ = -|err|) because under γ-discounted
+    # PPO the potential form telescopes to ≈(1-γ)·avg(Φ) ≈ 1%·|err| per step
+    # — far too weak to compete with the ±20 collision terms in this env.
+    # The direct penalty bypasses that and is non-zero every step. Stage-2
+    # (meta + KL distillation) keeps w=0 so the meta policy's preference
+    # behaviour comes from KL only, matching the original repo's
+    # pure_rl_meta_guided branch.
+    potential_reward_weight: float = 0.0
 
 
 PREFERENCE_DISTANCES = jnp.array([1.37, 1.90, 2.29, 3.31, 3.80])
@@ -123,6 +139,10 @@ class EnvState(NamedTuple):
     # Bookkeeping
     step_count: jax.Array        # scalar
     key: jax.Array               # PRNG (for stochastic target re-goal)
+    # Potential-based reward shaping carry: previous step's
+    # Φ(s) = -|target_dist - desired_dist|. When cfg.potential_reward_weight
+    # is 0 this is read but its contribution to reward is zero.
+    prev_potential: jax.Array    # scalar
 
 
 # ----- Reset -----------------------------------------------------------------
@@ -204,7 +224,14 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
     key, k_box, k_agent, k_pref, k_state = jax.random.split(key, 5)
     boxes = _spawn_boxes(k_box, cfg)
     robot_xy, target_xy, target_goal, h_xys, h_goals = _spawn_agents(k_agent, boxes, cfg)
-    pref_index = jax.random.randint(k_pref, (), 0, len(cfg.preference_dists))
+    # Stage-1 (guiding-policy training) pins pref_index to a fixed value; -1
+    # (default) means random sampling — branched at trace time on the Python
+    # int cfg.fixed_pref_index, so each guiding-policy jit-compile bakes in
+    # exactly one preference.
+    if cfg.fixed_pref_index >= 0:
+        pref_index = jnp.asarray(cfg.fixed_pref_index, dtype=jnp.int32)
+    else:
+        pref_index = jax.random.randint(k_pref, (), 0, len(cfg.preference_dists))
     valid = jnp.arange(cfg.max_human_num) < cfg.human_num
 
     # Initial OGM history: 3 copies of the first scan (no history yet)
@@ -213,6 +240,14 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
                          lidar_cfg)
     ogm0 = rasterize_ogm(scan, ogm_cfg, lidar_cfg)
     ogm_hist = jnp.stack([ogm0] * ogm_cfg.history_len, axis=0)
+
+    # Initial Φ(s) for potential-based shaping: −|target_dist − desired_dist|.
+    # Initialising it from the actual initial state means the first env_step's
+    # potential-reward contribution is 0 (Φ_curr − Φ_prev), so we don't see a
+    # spurious one-shot reward kick at episode start.
+    initial_target_dist = jnp.linalg.norm(target_xy - robot_xy)
+    initial_desired_dist = PREFERENCE_DISTANCES[pref_index]
+    initial_prev_potential = -jnp.abs(initial_target_dist - initial_desired_dist)
 
     state = EnvState(
         robot_xy=robot_xy,
@@ -230,6 +265,7 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
         pref_index=pref_index,
         step_count=jnp.array(0),
         key=k_state,
+        prev_potential=initial_prev_potential,
     )
     obs = build_obs(state, cfg, lidar_cfg, ogm_cfg)
     return state, obs
@@ -463,8 +499,20 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     )
     reward_future = jnp.min(masked, initial=0.0)
 
-    reward = reward_terminal + reward_discomfort_h + reward_discomfort_o + reward_future
+    # Dense per-step distance penalty (stage-1 guiding-policy training):
+    #   reward += -w * |target_dist - desired_dist|
+    # See EnvConfig.potential_reward_weight docstring for why this is the
+    # direct form rather than Ng-style potential shaping. `prev_potential`
+    # is kept on the state tuple for backward compatibility / inspection
+    # but isn't read here.
+    potential_cur = -jnp.abs(target_dist - desired_dist)
+    reward_distance = cfg.potential_reward_weight * potential_cur
+
+    reward = (reward_terminal + reward_discomfort_h + reward_discomfort_o
+              + reward_future + reward_distance)
     done = collision | timeout
+
+    new_state = new_state._replace(prev_potential=potential_cur)
 
     info = {
         'target_dist': target_dist,

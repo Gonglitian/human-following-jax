@@ -40,7 +40,9 @@ def eval_run(model, params, env_cfg, lcfg, ocfg, hcfg,
              n_episodes=100, max_steps=200, deterministic=True, seed=42):
     """Run n_episodes in the JAX env and collect per-step metrics.
 
-    Returns dict of per-episode metrics + raw arrays for inspection.
+    Returns dict of per-episode metrics + raw arrays for inspection. The
+    per-episode arrays include `pref_index` so callers can group by the
+    discrete following-preference index that the env sampled at reset.
     """
     @jax.jit
     def env_reset_v(keys):
@@ -65,6 +67,7 @@ def eval_run(model, params, env_cfg, lcfg, ocfg, hcfg,
     # Run n_episodes in PARALLEL via vmap — one env per episode
     keys = jax.random.split(jax.random.PRNGKey(seed), n_episodes)
     state, obs = env_reset_v(keys)
+    pref_index_per_ep = np.array(state.pref_index)  # (N,) discrete idx 0..4
 
     # Tracking arrays — collected per step then aggregated per episode
     target_dist_buf = []
@@ -134,7 +137,17 @@ def eval_run(model, params, env_cfg, lcfg, ocfg, hcfg,
         metrics['OCR'].append(ocr)
         metrics['SR'].append(int(not (tlr or hcr or ocr)))
 
-    return {k: np.array(v) for k, v in metrics.items()}
+    out = {k: np.array(v) for k, v in metrics.items()}
+    out['pref_index'] = pref_index_per_ep
+    # Per-episode mean target distance (averaged over the alive portion). Used
+    # to verify whether the policy actually adapts its follow distance to the
+    # preference signal — collapse across prefs ⇒ policy ignores preference.
+    mean_td = np.zeros(n_episodes, dtype=np.float32)
+    for n in range(n_episodes):
+        L = int(ep_len[n])
+        mean_td[n] = float(target_dist[:L, n].mean()) if L > 0 else float('nan')
+    out['mean_target_dist'] = mean_td
+    return out
 
 
 def main():
@@ -151,6 +164,12 @@ def main():
     ap.add_argument('--n-boxes', type=int, default=6)
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--deterministic', action='store_true', default=True)
+    ap.add_argument('--per-preference', action='store_true',
+                    help='Break down metrics by each of the 5 preference indices to verify '
+                         'the policy actually adapts to the preference signal.')
+    ap.add_argument('--fixed-preference', type=int, default=-1,
+                    help='Pin every eval episode to this preference idx (0..4). '
+                         'Use to verify a single guiding policy. -1 = random.')
     args = ap.parse_args()
 
     env_cfg = EnvConfig(
@@ -158,6 +177,7 @@ def main():
         human_num=args.human_num,
         n_boxes=args.n_boxes,
         max_steps=args.max_steps,
+        fixed_pref_index=args.fixed_preference,
     )
     lcfg = LidarConfig(n_rays=args.n_rays)
     ocfg = OgmConfig()
@@ -200,6 +220,43 @@ def main():
 
     print(f'\n  mean ep_length: {metrics["ep_length"].mean():.1f} steps '
           f'(max {args.max_steps})')
+
+    if args.per_preference:
+        # Group metrics by preference index. PREFERENCE_DISTANCES[i] is the
+        # desired follow distance for pref_index=i. If the policy actually
+        # uses the preference signal, mean_target_dist[i] should track
+        # PREFERENCE_DISTANCES[i]; if it doesn't, all rows collapse together.
+        from env.crowd_follow_env import PREFERENCE_DISTANCES as _PREFD
+        pref_dists = np.array(_PREFD)
+        print('\n=== Per-preference breakdown (separation ⇒ policy uses pref signal) ===')
+        print(f'  {"pref":>5} {"desired_d":>10} {"mean_td":>10} {"|td-d|":>10} '
+              f'{"WRP%":>7} {"SR%":>6} {"n_ep":>5}')
+        for idx in range(len(pref_dists)):
+            mask = metrics['pref_index'] == idx
+            n_ep = int(mask.sum())
+            if n_ep == 0:
+                print(f'  {idx:>5d} {pref_dists[idx]:>10.2f} {"-":>10} {"-":>10} '
+                      f'{"-":>7} {"-":>6} {n_ep:>5d}')
+                continue
+            mean_td_idx = float(metrics['mean_target_dist'][mask].mean())
+            err = abs(mean_td_idx - pref_dists[idx])
+            wrp = float(metrics['WRP'][mask].mean() * 100)
+            sr = float(metrics['SR'][mask].mean() * 100)
+            print(f'  {idx:>5d} {pref_dists[idx]:>10.2f} {mean_td_idx:>10.2f} '
+                  f'{err:>10.2f} {wrp:>7.1f} {sr:>6.1f} {n_ep:>5d}')
+
+        # Quality signal: spread of mean_target_dist across the 5 preference
+        # bins. >0.5 m ⇒ preference following actually works; <0.2 m ⇒ policy
+        # ignored the signal (baseline-PPO-only behavior).
+        per_pref_means = []
+        for idx in range(len(pref_dists)):
+            mask = metrics['pref_index'] == idx
+            if mask.any():
+                per_pref_means.append(float(metrics['mean_target_dist'][mask].mean()))
+        if len(per_pref_means) >= 2:
+            spread = max(per_pref_means) - min(per_pref_means)
+            print(f'\n  spread(mean_target_dist) across 5 prefs: {spread:.2f} m '
+                  f'(>0.5 m ⇒ pref following works; ~0 ⇒ pref ignored)')
 
 
 if __name__ == '__main__':
