@@ -27,8 +27,12 @@ from .jax_polygons import ray_cast_polygons
 
 
 class LidarConfig(NamedTuple):
+    # Paper config (audit D2): lidar.max_range = 5.0, robot.sensor_range = 5.
+    # Using 12 m corrupts OGM hit-vs-maxed-out detection — cells 6m away get
+    # flagged as hits in JAX but max-outs in paper. OGM grid 50 x 50 @ 0.2m =
+    # 10m x 10m view, so max_range=5 m (radius) is the safe paper-aligned bound.
     n_rays: int = 1080         # SLAMTEC A1 native angular resolution
-    max_range: float = 12.0    # m (matches A1)
+    max_range: float = 5.0     # m  (paper-fidelity; was 12.0)
     angle_min: float = -jnp.pi
     angle_max: float = jnp.pi
 

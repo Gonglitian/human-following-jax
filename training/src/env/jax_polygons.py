@@ -422,11 +422,13 @@ def _aabb_min_distance(a: jax.Array, b: jax.Array) -> jax.Array:
 
 
 def spawn_polygons(key: jax.Array, cfg: SpawnConfig = SpawnConfig()
-                   ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                   ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Generate one obstacle layout matching the paper's distribution.
 
-    Returns ``(polygons, n_verts, valid)`` with shape
-    ``((max_polygons, V_max, 2), (max_polygons,), (max_polygons,))``.
+    Returns ``(polygons, n_verts, valid, region_aabbs)`` with shape
+    ``((max_polygons, V_max, 2), (max_polygons,), (max_polygons,), (3, 4))``.
+    ``region_aabbs`` is the 3-region (main, upper_right, lower) free-space
+    rectangle stack used by callers for free-space sampling (audit D11).
     """
     k_walls, k_inner = jax.random.split(key)
     walls, walls_nv, walls_v, free_spaces = _build_walls(cfg, k_walls)
@@ -501,7 +503,7 @@ def spawn_polygons(key: jax.Array, cfg: SpawnConfig = SpawnConfig()
         polys, n_verts, valid, aabbs = try_one(
             keys[i], rid, polys, n_verts, valid, aabbs, 10 + i)
 
-    return polys, n_verts, valid
+    return polys, n_verts, valid, free_spaces
 
 
 # =============================================================================
@@ -627,7 +629,7 @@ def _run_tests():
 
     # ---- Test 5: end-to-end spawn ------------------------------------------
     key = jax.random.PRNGKey(0)
-    polys, nv, val = spawn_polygons(key)
+    polys, nv, val, _free = spawn_polygons(key)
     n_valid = int(jnp.sum(val))
     angles = jnp.linspace(-jnp.pi, jnp.pi, 360, endpoint=False)
     d = ray_cast_polygons(jnp.array([0.0, 0.0]), angles, polys, nv, val, max_range=5.0)

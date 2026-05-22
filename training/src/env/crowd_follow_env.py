@@ -70,24 +70,39 @@ class EnvConfig(NamedTuple):
     discomfort_dist_obstacle: float = 0.50        # paper: 0.50
     discomfort_penalty_factor: float = 10.0       # paper: 10
     target_speed: float = 1.0                     # paper humans.v_pref = 1.0
-    # Following preference: which discrete distance to follow at
-    # -2: 1.37 | -1: 1.90 | 0: 2.29 | 1: 3.31 | 2: 3.80
+    # Paper-fidelity preference scheme (audit C1):
+    #
+    # * Stage 1 (baseline / guiding-policy training): preference_distance is
+    #   sampled continuously per episode from U(1.5, 3.0) — matches
+    #   ``crowd_sim_following.py:778`` in the pure_rl_baseline branch.
+    #   For training 5 *separate* guiding policies, set fixed_pref_index ∈
+    #   {0..4}; the per-episode preference_distance is then snapped to one
+    #   of ``GUIDING_PREFERENCE_DISTANCES = [1.5, 1.875, 2.25, 2.625, 3.0]``
+    #   (uniform 5-quantization of the continuous range).
+    # * Stage 2 (meta + KL distillation): the obs key is the categorical
+    #   ``following_preference ∈ {-2..+2}`` (a float), and the reward has NO
+    #   preference-distance term (``potential_reward_weight=0``). Meta
+    #   policy learns preference behaviour via KL from the 5 guiding
+    #   policies, matching ``pure_rl_meta_guided/crowd_sim_following.py:82``.
+    stage: int = 1                                # 1 = baseline/guiding | 2 = meta
+    # Legacy: kept so older configs / unit tests still construct EnvConfig.
     preference_dists: tuple = (1.37, 1.90, 2.29, 3.31, 3.80)
-    # Stage-1 (guiding-policy training): set fixed_pref_index ∈ {0,1,2,3,4}
-    # to force every reset to use the same preference idx. -1 = random
-    # sampling (default; matches the meta-training env).
+    # Stage-1: set fixed_pref_index ∈ {0..4} to FREEZE the continuous
+    # preference distance to one of the 5 quantized values
+    # ``GUIDING_PREFERENCE_DISTANCES``. -1 = continuous U(1.5, 3.0).
     fixed_pref_index: int = -1
-    # Stage-1 guiding-policy training: Ng et al. 1999 potential-based shaping
-    # exactly matching the original repo's pure_rl_baseline calc_reward:
-    #   reward += w * (Φ(s') - Φ(s)),  Φ(s) = -|target_dist - desired_dist|
-    # Combined with target-at-preference spawn (so Φ_0 = 0) this gives the
-    # agent a per-step gradient toward maintaining `desired_dist`. Stage-2
-    # (meta + KL distillation) keeps w=0 so the meta policy's preference
-    # behaviour comes from KL only, again matching pure_rl_meta_guided.
+    # Stage-1: Ng et al. 1999 potential-based shaping w * (Φ(s') - Φ(s)),
+    # Φ(s) = -|target_dist - preference_distance|. Stage-2: 0.
     potential_reward_weight: float = 0.0
 
 
+# Legacy fabricated quantization (kept for back-compat tests).
 PREFERENCE_DISTANCES = jnp.array([1.37, 1.90, 2.29, 3.31, 3.80])
+
+# Paper-fidelity 5-quantization of U(1.5, 3.0) for stage-1 guiding policies.
+# Index i (0..4) → 1.5 + (i / 4) * (3.0 - 1.5). Stage 2 maps index → value-2
+# to produce following_preference ∈ {-2,-1,0,1,2}.
+GUIDING_PREFERENCE_DISTANCES = jnp.array([1.5, 1.875, 2.25, 2.625, 3.0])
 
 # Static polygon-layout config. Same SpawnConfig() instance for all envs —
 # vmap broadcasts it as a Python (static) arg through ``spawn_polygons``.
@@ -143,6 +158,11 @@ class EnvState(NamedTuple):
     human_vel: jax.Array         # (M, 2)
     human_goal: jax.Array        # (M, 2)
     human_valid: jax.Array       # (M,) bool — currently active
+    # Per-human attributes (audit D6/D7): sampled at reset from
+    #   radius ~ U(0.3, 0.4),  v_pref ~ U(0.7, 1.4)
+    # — matches utils/agent.py::sample_random_attributes().
+    human_radius_arr: jax.Array  # (M,)  float — per-human radius
+    human_v_pref_arr: jax.Array  # (M,)  float — per-human preferred speed
     # Static obstacles (rotated-box / L-shape polygons matching paper distribution)
     polygons: jax.Array          # (max_polys, V_MAX, 2)
     n_verts: jax.Array           # (max_polys,) int32
@@ -150,10 +170,25 @@ class EnvState(NamedTuple):
     # Pre-baked line segments for ORCA. Padded segments are degenerate
     # (a == b) and placed far away, so ORCA's distance gate masks them.
     obstacle_segments: jax.Array # (max_polys * V_MAX, 2, 2)
+    # 3-region AABBs for free-space sampling (audit D11). Matches the
+    # paper's get_random_position_in_free_space which picks uniformly from
+    # {main, upper_right, lower}. Each AABB is [xmin, ymin, xmax, ymax],
+    # rotated alongside the rest of the scene at reset.
+    region_aabbs: jax.Array      # (3, 4)  float
     # OGM history rolling buffer
     ogm_history: jax.Array       # (history_len, H, W) int8
-    # Following preference (which discrete d* to target)
-    pref_index: jax.Array        # scalar int in [0..4]
+    # Stage-1: per-episode continuous preference_distance ∈ [1.5, 3.0]
+    # (audit C1). For fixed_pref_index>=0 this is one of the 5
+    # GUIDING_PREFERENCE_DISTANCES. Stage-2: the value is set from
+    # pref_index (= index in {0..4}) to GUIDING_PREFERENCE_DISTANCES[idx]
+    # but reward weight is 0; obs uses pref_index-2 as
+    # ``following_preference``.
+    preference_distance: jax.Array  # scalar float
+    pref_index: jax.Array           # scalar int in [0..4]  (stage-2 obs)
+    # Stuck-detection rolling buffer for target re-goal (audit C10):
+    # last 12 target positions = 3.0 s window at dt=0.25.
+    target_recent_xy: jax.Array     # (12, 2)
+    target_recent_idx: jax.Array    # scalar int — next write slot
     # Bookkeeping
     step_count: jax.Array        # scalar
     key: jax.Array               # PRNG (for stochastic target re-goal)
@@ -200,20 +235,35 @@ def _min_polygon_clearance(point: jax.Array, polygons: jax.Array,
 
 # ----- Reset -----------------------------------------------------------------
 def _sample_free(key: jax.Array, polygons: jax.Array, n_verts: jax.Array,
-                 valid_polygons: jax.Array, cfg: EnvConfig,
-                 n_attempts: int = 16, margin: float = 0.4) -> jax.Array:
-    """JAX-friendly rejection sampler: pick the candidate (out of ``n_attempts``
-    uniform samples) farthest from any polygon obstacle. Replaces the original
-    AABB clip-distance sampler. Uses the polygon SDF as the "distance from
-    obstacle" metric: positive outside, negative inside, so a point with the
-    largest min-SDF is the most free.
+                 valid_polygons: jax.Array, region_aabbs: jax.Array,
+                 cfg: EnvConfig,
+                 n_attempts: int = 16, margin: float = 0.5) -> jax.Array:
+    """JAX-friendly rejection sampler restricted to the paper's 3-region union.
+
+    Paper ``get_random_position_in_free_space`` (audit D11): pick uniform
+    ``area_name`` from {main, upper_right, lower}, then sample inside its
+    AABB shrunk by 0.5 m. We replicate that: per attempt, choose a region
+    uniformly, sample inside, then pick the candidate with the largest
+    polygon SDF clearance.
+
+    ``region_aabbs`` is in the env's frame *after* the global rotation, so
+    "inside the AABB" is approximate after rotation — but the SDF max
+    argmax across 16 candidates rejects bad samples anyway.
     """
     keys = jax.random.split(key, n_attempts)
 
     def _one(k):
-        return jax.random.uniform(k, (2,),
-                                  minval=-cfg.arena_size + margin,
-                                  maxval=cfg.arena_size - margin)
+        k_r, k_xy = jax.random.split(k)
+        r_idx = jax.random.randint(k_r, (), 0, 3)
+        aabb = region_aabbs[r_idx]
+        # Note: after global rotation region_aabbs[*] still bounds the same
+        # axis-aligned region rectangles in *unrotated* coords; the rotation
+        # is applied at the end of reset to polygons + region_aabbs alike.
+        # Sample inside the rectangle with a margin.
+        u = jax.random.uniform(k_xy, (2,), minval=0.0, maxval=1.0)
+        x = aabb[0] + margin + u[0] * jnp.maximum(0.0, aabb[2] - aabb[0] - 2 * margin)
+        y = aabb[1] + margin + u[1] * jnp.maximum(0.0, aabb[3] - aabb[1] - 2 * margin)
+        return jnp.stack([x, y])
     pts = jax.vmap(_one)(keys)                                          # (n_attempts, 2)
     sd_min = jax.vmap(lambda p: _min_polygon_clearance(
         p, polygons, n_verts, valid_polygons))(pts)                     # (n_attempts,)
@@ -221,29 +271,35 @@ def _sample_free(key: jax.Array, polygons: jax.Array, n_verts: jax.Array,
 
 
 def _spawn_agents(key: jax.Array, polygons: jax.Array, n_verts: jax.Array,
-                  valid_polygons: jax.Array, cfg: EnvConfig,
-                  target_spawn_dist: jax.Array):
+                  valid_polygons: jax.Array, region_aabbs: jax.Array,
+                  cfg: EnvConfig, target_spawn_dist: jax.Array):
     """Spawn robot + target + other humans in free space (polygon-aware).
 
-    The target spawns at ``target_spawn_dist`` from the robot — for stage-1
-    guiding-policy training this is the preference distance, so the initial
-    geometry already matches the desired follow distance and Φ_0 = 0
-    (matching the original `pure_rl_baseline` env's spawn convention).
+    The target spawns at ``target_spawn_dist`` from the robot — stage-1 uses
+    the continuous preference distance (so Φ_0 = 0 spawn convention from
+    pure_rl_baseline), stage-2 uses the fixed 2.0 m from pure_rl_meta_guided.
+
+    All sampling happens in the unrotated frame; ``env_reset`` applies a
+    rigid global rotation afterward to robot+target+humans+polygons.
 
     Returns (robot_xy, target_xy, target_goal, human_xys, human_goals).
     """
     M = cfg.max_human_num
     # Split keys: 1 robot, 1 target-direction, 1 target-goal, M human-xy, M human-goal
     keys = jax.random.split(key, 3 + 2 * M)
-    robot_xy = _sample_free(keys[0], polygons, n_verts, valid_polygons, cfg)
+    robot_xy = _sample_free(keys[0], polygons, n_verts, valid_polygons,
+                            region_aabbs, cfg)
     angle = jax.random.uniform(keys[1], (), minval=0, maxval=2 * jnp.pi)
     target_xy = robot_xy + jnp.array([jnp.cos(angle), jnp.sin(angle)]) * target_spawn_dist
-    target_goal = _sample_free(keys[2], polygons, n_verts, valid_polygons, cfg)
+    target_goal = _sample_free(keys[2], polygons, n_verts, valid_polygons,
+                               region_aabbs, cfg)
 
     # Per-human free-space spawn + free-space goal — vmap over M
-    h_xys = jax.vmap(lambda k: _sample_free(k, polygons, n_verts, valid_polygons, cfg))(
+    h_xys = jax.vmap(lambda k: _sample_free(
+        k, polygons, n_verts, valid_polygons, region_aabbs, cfg))(
         keys[3:3 + M])
-    h_goals = jax.vmap(lambda k: _sample_free(k, polygons, n_verts, valid_polygons, cfg))(
+    h_goals = jax.vmap(lambda k: _sample_free(
+        k, polygons, n_verts, valid_polygons, region_aabbs, cfg))(
         keys[3 + M:3 + 2 * M])
     return robot_xy, target_xy, target_goal, h_xys, h_goals
 
@@ -253,41 +309,94 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
               human_cfg: HumanConfig) -> tuple[EnvState, dict]:
     """Initial state + first observation.
 
-    Note: lidar_cfg, ogm_cfg, human_cfg are passed separately so they can be
-    static_argnames=()-style baked into jit.
+    Patches applied (see audit_findings.md):
+      * C1: stage-conditional preference scheme.
+      * C2: stage-conditional target spawn distance
+            (stage-1: preference_distance; stage-2: fixed 2.0 m).
+      * C3: random robot yaw0 ∈ U(0, 2π) + rigid global rotation.
+      * D6/D7: per-human radius ~ U(0.3, 0.4), v_pref ~ U(0.7, 1.4).
+      * D11: 3-region free-space sampling (region_aabbs in state).
+      * D8: OGM uses STATIC-only scan (no humans).
     """
-    key, k_poly, k_pref, k_agent, k_state = jax.random.split(key, 5)
-    polygons, n_verts, valid_polygons = spawn_polygons(k_poly, _POLY_SPAWN_CFG)
-    obstacle_segments = _polygons_to_segments(polygons, n_verts, valid_polygons)
+    (key, k_poly, k_pref, k_pref_d, k_agent, k_yaw, k_rot,
+     k_hradius, k_hvpref, k_state) = jax.random.split(key, 10)
 
-    # Sample preference BEFORE spawning agents so the target can be placed
-    # at the preference distance from the robot (Φ_0 ≈ 0 spawn convention).
-    if cfg.fixed_pref_index >= 0:
-        pref_index = jnp.asarray(cfg.fixed_pref_index, dtype=jnp.int32)
+    polygons, n_verts, valid_polygons, region_aabbs = spawn_polygons(
+        k_poly, _POLY_SPAWN_CFG)
+
+    # ---- Stage-conditional preference (audit C1) ----
+    # Stage 1: continuous U(1.5, 3.0) unless fixed_pref_index ≥ 0 (quantized).
+    # Stage 2: pref_index ∈ U{0..4} (used to emit following_preference in obs).
+    if cfg.stage == 2:
+        pref_index = jax.random.randint(k_pref, (),
+                                        0, GUIDING_PREFERENCE_DISTANCES.shape[0])
+        # Stage-2 preference_distance is unused for the reward (w=0) but we
+        # snap to the same quantization to keep info consistent.
+        preference_distance = GUIDING_PREFERENCE_DISTANCES[pref_index]
+        target_spawn_dist = jnp.asarray(2.0, dtype=jnp.float32)            # C2
     else:
-        pref_index = jax.random.randint(k_pref, (), 0, len(cfg.preference_dists))
-    desired_dist = PREFERENCE_DISTANCES[pref_index]
+        if cfg.fixed_pref_index >= 0:
+            # Stage-1 guiding-policy: lock to one of the 5 quantized distances.
+            pref_index = jnp.asarray(cfg.fixed_pref_index, dtype=jnp.int32)
+            preference_distance = GUIDING_PREFERENCE_DISTANCES[pref_index]
+        else:
+            # Stage-1 baseline (default): continuous U(1.5, 3.0).
+            preference_distance = jax.random.uniform(k_pref_d, (),
+                                                     minval=1.5, maxval=3.0)
+            # pref_index is not used in stage-1 obs (it's a stage-2 concept),
+            # but EnvState needs a value; use the nearest of the 5 quantized.
+            idx_f = (preference_distance - 1.5) / (3.0 - 1.5) * 4.0
+            pref_index = jnp.clip(jnp.round(idx_f), 0, 4).astype(jnp.int32)
+        target_spawn_dist = preference_distance                            # C2
+
     robot_xy, target_xy, target_goal, h_xys, h_goals = _spawn_agents(
-        k_agent, polygons, n_verts, valid_polygons, cfg,
-        target_spawn_dist=desired_dist,
+        k_agent, polygons, n_verts, valid_polygons, region_aabbs, cfg,
+        target_spawn_dist=target_spawn_dist,
     )
     valid = jnp.arange(cfg.max_human_num) < cfg.human_num
 
-    # Initial OGM history: 3 copies of the first scan (no history yet)
-    scan = simulate_scan(robot_xy, jnp.array(0.0),
+    # ---- Per-human attribute randomization (audit D6/D7) ----
+    human_radius_arr = jax.random.uniform(
+        k_hradius, (cfg.max_human_num,), minval=0.3, maxval=0.4)
+    human_v_pref_arr = jax.random.uniform(
+        k_hvpref, (cfg.max_human_num,), minval=0.7, maxval=1.4)
+
+    # ---- Random initial robot yaw + global rotation (audit C3) ----
+    robot_yaw0 = jax.random.uniform(k_yaw, (), minval=0.0, maxval=2 * jnp.pi)
+    rot_theta = jax.random.uniform(k_rot, (), minval=0.0, maxval=2 * jnp.pi)
+    cos_t = jnp.cos(rot_theta)
+    sin_t = jnp.sin(rot_theta)
+    robot_xy = _rotate_xy(robot_xy, cos_t, sin_t)
+    target_xy = _rotate_xy(target_xy, cos_t, sin_t)
+    target_goal = _rotate_xy(target_goal, cos_t, sin_t)
+    h_xys = _rotate_xy(h_xys, cos_t, sin_t)
+    h_goals = _rotate_xy(h_goals, cos_t, sin_t)
+    polygons = _rotate_xy(polygons, cos_t, sin_t)
+    region_aabbs = _rotate_aabbs(region_aabbs, cos_t, sin_t)
+    # robot_yaw0 also rotates by rot_theta.
+    robot_yaw0 = (robot_yaw0 + rot_theta) % (2 * jnp.pi)
+
+    obstacle_segments = _polygons_to_segments(polygons, n_verts, valid_polygons)
+
+    # ---- Initial OGM: STATIC-ONLY scan (audit D8) ----
+    static_circles = jnp.empty((0, 3), dtype=jnp.float32)
+    scan = simulate_scan(robot_xy, robot_yaw0,
                          polygons, n_verts, valid_polygons,
-                         _humans_as_circles(target_xy, h_xys, valid, cfg),
-                         lidar_cfg)
+                         static_circles, lidar_cfg)
     ogm0 = rasterize_ogm(scan, ogm_cfg, lidar_cfg)
     ogm_hist = jnp.stack([ogm0] * ogm_cfg.history_len, axis=0)
 
     initial_target_dist = jnp.linalg.norm(target_xy - robot_xy)
-    initial_prev_potential = -jnp.abs(initial_target_dist - desired_dist)
+    initial_prev_potential = -jnp.abs(initial_target_dist - preference_distance)
+
+    # Stuck-detection buffer (audit C10) — seed with target's spawn pose so
+    # cumulative displacement starts at 0.
+    target_recent_xy = jnp.tile(target_xy[None, :], (12, 1))
 
     state = EnvState(
         robot_xy=robot_xy,
         robot_vel=jnp.zeros(2),
-        robot_yaw=jnp.array(0.0),
+        robot_yaw=robot_yaw0,
         target_xy=target_xy,
         target_vel=jnp.zeros(2),
         target_goal=target_goal,
@@ -295,12 +404,18 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
         human_vel=jnp.zeros((cfg.max_human_num, 2)),
         human_goal=h_goals,
         human_valid=valid,
+        human_radius_arr=human_radius_arr,
+        human_v_pref_arr=human_v_pref_arr,
         polygons=polygons,
         n_verts=n_verts,
         valid_polygons=valid_polygons,
         obstacle_segments=obstacle_segments,
+        region_aabbs=region_aabbs,
         ogm_history=ogm_hist,
+        preference_distance=preference_distance,
         pref_index=pref_index,
+        target_recent_xy=target_recent_xy,
+        target_recent_idx=jnp.array(0, dtype=jnp.int32),
         step_count=jnp.array(0),
         key=k_state,
         prev_potential=initial_prev_potential,
@@ -309,20 +424,59 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
     return state, obs
 
 
-def _humans_as_circles(target_xy, human_xys, human_valid, cfg):
+def _humans_as_circles(target_xy, human_xys, human_valid, cfg,
+                       human_radii=None, target_radius=None):
     """Stack target + valid humans as ``(M+1, 3)`` circle obstacles for LiDAR.
 
-    Radii MUST come from :func:`collision_radius` so the LiDAR-rendered
-    footprint matches what the env's collision check uses; otherwise the
-    agent learns to avoid the wrong-sized obstacle. Invalid humans get
-    radius 0 (no LiDAR return).
+    With paper-fidelity randomization (audit D6/D7), each human and the
+    target carry their own sampled radius (U(0.3, 0.4)). If ``human_radii``
+    / ``target_radius`` are None, falls back to the legacy single
+    ``collision_radius`` value.
+
+    Invalid humans get radius 0 (no LiDAR return).
     """
-    r_target = collision_radius('target', cfg)
-    r_human = collision_radius('human', cfg)
-    target_circle = jnp.array([[target_xy[0], target_xy[1], r_target]])
-    radii = jnp.where(human_valid, r_human, 0.0)
+    if target_radius is None:
+        r_target = collision_radius('target', cfg)
+    else:
+        r_target = target_radius
+    target_circle = jnp.stack([target_xy[0], target_xy[1], jnp.asarray(r_target)])[None, :]
+    if human_radii is None:
+        r_human = collision_radius('human', cfg)
+        radii = jnp.where(human_valid, r_human, 0.0)
+    else:
+        radii = jnp.where(human_valid, human_radii, 0.0)
     human_circles = jnp.concatenate([human_xys, radii[:, None]], axis=-1)
     return jnp.concatenate([target_circle, human_circles], axis=0)
+
+
+def _rotate_xy(xy: jax.Array, cos_t: jax.Array, sin_t: jax.Array) -> jax.Array:
+    """Apply 2D rotation around origin to ``xy`` of shape (..., 2)."""
+    x = xy[..., 0]
+    y = xy[..., 1]
+    return jnp.stack([cos_t * x - sin_t * y,
+                      sin_t * x + cos_t * y], axis=-1)
+
+
+def _rotate_aabbs(aabbs: jax.Array, cos_t: jax.Array, sin_t: jax.Array) -> jax.Array:
+    """Rotate ``(K, 4)`` axis-aligned bboxes; return new axis-aligned bboxes
+    of the rotated rectangles (their bounding boxes).
+
+    For free-space sampling we only need a containing region; using the
+    AABB of the rotated rectangle is conservative-enough — the SDF check
+    in ``_sample_free`` removes any candidate that fell inside a polygon.
+    """
+    xmin = aabbs[:, 0]; ymin = aabbs[:, 1]
+    xmax = aabbs[:, 2]; ymax = aabbs[:, 3]
+    corners = jnp.stack([
+        jnp.stack([xmin, ymin], axis=-1),
+        jnp.stack([xmax, ymin], axis=-1),
+        jnp.stack([xmax, ymax], axis=-1),
+        jnp.stack([xmin, ymax], axis=-1),
+    ], axis=1)                                    # (K, 4, 2)
+    rotated = _rotate_xy(corners, cos_t, sin_t)   # (K, 4, 2)
+    new_min = jnp.min(rotated, axis=1)
+    new_max = jnp.max(rotated, axis=1)
+    return jnp.concatenate([new_min, new_max], axis=-1)
 
 
 # ----- Observation -----------------------------------------------------------
@@ -355,9 +509,14 @@ def build_obs(state: EnvState, cfg: EnvConfig,
     order = jnp.argsort(sort_key)
     spatial_edges_sorted = spatial_edges_unsorted[order]
     visible_sorted = visible[order]
-    spatial_edges = jnp.where(visible_sorted[:, None], spatial_edges_sorted, 0.0)
+    # Audit C4: invisible / out-of-range slots are padded with 15.0
+    # (paper convention — line 657), NOT 0.0.
+    spatial_edges = jnp.where(visible_sorted[:, None], spatial_edges_sorted, 15.0)
 
-    detected = jnp.sum(visible).astype(jnp.float32)[None]
+    # Audit C5: paper floors detected_human_num at 1 so the policy's
+    # divide-by-detected-num doesn't blow up (line 660-661).
+    detected = jnp.maximum(jnp.sum(visible).astype(jnp.float32), 1.0)
+    detected = detected[None]
 
     # target_human_traj: (12,) predicted target xy
     target_rel = (state.target_xy[None, :] +
@@ -408,71 +567,71 @@ def _goal_pref_velocity(pos: jax.Array, goal: jax.Array, v_max: float) -> jax.Ar
 
 def _step_humans_orca(target_xy, target_vel, target_goal,
                      human_xy, human_vel, human_goal, human_valid,
-                     robot_xy, robot_vel,
+                     human_radius_arr, human_v_pref_arr,
                      obstacle_segments, cfg: EnvConfig, human_cfg: HumanConfig):
-    """Run one ORCA step for the target + all other humans + robot-as-obstacle.
+    """Run one ORCA step for the target + all other humans.
+
+    Audit C8: robot is NOT in the ORCA group (paper sets robot.visible=False
+    in config.sim, so humans never see the robot as a reciprocal avoider).
 
     Returns ``(new_target_xy, new_target_vel, new_human_xy, new_human_vel)``.
 
     Layout
     ------
-    The ORCA group has ``N = 1 (target) + max_human_num (others) + 1 (robot)``
-    agents. The robot is included so humans see it as a reciprocal avoider,
-    but its output velocity is ignored — the robot's pose is driven by the
-    policy.
+    ``N = 1 (target) + max_human_num (others)``. Per-agent radii and
+    per-agent preferred-speed come from ``human_radius_arr`` /
+    ``human_v_pref_arr`` (audit D6/D7). The target is index 0 and uses
+    ``human_radius_arr[0] / human_v_pref_arr[0]`` (it IS the first sampled
+    human in the paper's flow).
     """
-    orca_cfg = _orca_config_from_env(cfg, human_cfg)
-    v_max = human_cfg.desired_speed
+    # OrcaConfig.max_speed clamps ALL agents to a single global cap; set it
+    # to the maximum possible sampled v_pref (1.4) so per-human values pass
+    # through unaltered.
+    orca_cfg = OrcaConfig(
+        time_step=cfg.time_step,
+        max_speed=1.4,
+    )
     M = cfg.max_human_num
 
-    # ---- Assemble agent arrays ----
+    # ---- Assemble agent arrays (target + humans, NO robot) ----
     positions = jnp.concatenate([
         target_xy[None, :],          # (1, 2)
         human_xy,                    # (M, 2)
-        robot_xy[None, :],           # (1, 2)
-    ], axis=0)                       # (N, 2)
+    ], axis=0)                       # (N=M+1, 2)
     velocities = jnp.concatenate([
         target_vel[None, :],
         human_vel,
-        robot_vel[None, :],
     ], axis=0)
 
-    # Preferred velocities = direction to goal at desired speed (target + humans);
-    # robot's pref_vel is its current velocity (it's not being controlled here).
-    target_pref = _goal_pref_velocity(target_xy, target_goal, v_max)
-    human_pref = jax.vmap(_goal_pref_velocity, in_axes=(0, 0, None))(
-        human_xy, human_goal, v_max)
+    # Per-agent preferred speed: target uses slot 0 of human_v_pref_arr (it
+    # was the first sampled human in paper's flow).
+    target_vmax = human_v_pref_arr[0]
+    target_pref = _goal_pref_velocity(target_xy, target_goal, target_vmax)
+    human_pref = jax.vmap(_goal_pref_velocity, in_axes=(0, 0, 0))(
+        human_xy, human_goal, human_v_pref_arr)
     pref_velocities = jnp.concatenate([
         target_pref[None, :],
         human_pref,
-        robot_vel[None, :],
     ], axis=0)
 
-    # Radii: target & humans share the human collision radius; robot uses its own.
-    r_human = collision_radius('human', cfg)
-    r_robot = collision_radius('robot', cfg)
+    # Per-agent radii (audit D6).
+    target_radius = human_radius_arr[0]
     radii = jnp.concatenate([
-        jnp.array([r_human]),
-        jnp.full((M,), r_human),
-        jnp.array([r_robot]),
+        target_radius[None],
+        human_radius_arr,
     ])
 
-    # Validity: target always valid; humans use existing mask; robot always valid.
+    # Validity: target always valid; humans use existing mask.
     valid_mask = jnp.concatenate([
         jnp.array([True]),
         human_valid,
-        jnp.array([True]),
     ])
 
     new_vels = apply_orca(positions, velocities, pref_velocities,
                           radii, valid_mask, obstacle_segments, orca_cfg)
 
-    # Integrate positions (Euler). Invalid humans get frozen at previous pose
-    # (their new_vel is already zero from apply_orca's masking, but we also
-    # freeze position to avoid drift from any rounding).
     new_target_vel = new_vels[0]
     new_human_vel = new_vels[1:1 + M]
-    # robot output is discarded.
 
     new_target_xy = target_xy + new_target_vel * cfg.time_step
     new_human_xy_raw = human_xy + new_human_vel * cfg.time_step
@@ -505,30 +664,49 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     new_robot_xy = state.robot_xy + new_robot_vel * dt
     new_robot_yaw = jnp.arctan2(new_robot_vel[1], new_robot_vel[0])
 
-    # 2) Target re-goal if reached (matches paper end_goal_changing=True)
+    # 2) Target re-goal — audit C10:
+    #    threshold = human radius (0.2), OR is_stuck.
+    #    is_stuck: cumulative displacement over last 12 positions (3.0s) < 0.5 m.
     k1, k_humans = jax.random.split(key, 2)
     dist_to_goal = jnp.linalg.norm(state.target_goal - state.target_xy) + 1e-6
-    reached = dist_to_goal < 0.5
-    new_goal_proposal = _sample_free(
-        k1, state.polygons, state.n_verts, state.valid_polygons, cfg,
-    )
-    new_target_goal = jnp.where(reached, new_goal_proposal, state.target_goal)
+    reached = dist_to_goal < 0.2
 
-    # 3) Run ORCA over target + all humans + robot-as-obstacle
+    # Stuck detection over the recent buffer. Use sum-of-step displacements,
+    # which corresponds to the paper's "distance_moved < 0.5 m over 3 s".
+    deltas = jnp.diff(state.target_recent_xy, axis=0)            # (11, 2)
+    cum_disp = jnp.sum(jnp.linalg.norm(deltas, axis=-1))         # scalar
+    # Only consider "stuck" after the buffer has been filled (step_count >= 12)
+    # so the early-episode zeros don't trigger a spurious re-goal.
+    buffer_filled = state.step_count >= 12
+    is_stuck = buffer_filled & (cum_disp < 0.5)
+
+    new_goal_proposal = _sample_free(
+        k1, state.polygons, state.n_verts, state.valid_polygons,
+        state.region_aabbs, cfg,
+    )
+    needs_regoal = reached | is_stuck
+    new_target_goal = jnp.where(needs_regoal, new_goal_proposal, state.target_goal)
+
+    # 3) Run ORCA over target + all humans (NO robot — audit C8). Per-human
+    #    radii and v_pref come from state arrays (audit D6/D7).
     new_target_xy, new_target_vel, new_h_xy, new_h_vel = _step_humans_orca(
         state.target_xy, state.target_vel, new_target_goal,
         state.human_xy, state.human_vel, state.human_goal, state.human_valid,
-        new_robot_xy, new_robot_vel,
+        state.human_radius_arr, state.human_v_pref_arr,
         state.obstacle_segments, cfg, human_cfg,
     )
 
-    # 4) Recompute LiDAR + OGM
-    circles = _humans_as_circles(new_target_xy, new_h_xy, state.human_valid, cfg)
-    scan = simulate_scan(new_robot_xy, new_robot_yaw,
-                         state.polygons, state.n_verts, state.valid_polygons,
-                         circles, lidar_cfg)
-    new_ogm = rasterize_ogm(scan, ogm_cfg, lidar_cfg)
+    # 4) Recompute LiDAR + OGM. Audit D8: OGM must be STATIC-ONLY.
+    static_circles = jnp.empty((0, 3), dtype=jnp.float32)
+    scan_static = simulate_scan(new_robot_xy, new_robot_yaw,
+                                state.polygons, state.n_verts, state.valid_polygons,
+                                static_circles, lidar_cfg)
+    new_ogm = rasterize_ogm(scan_static, ogm_cfg, lidar_cfg)
     new_ogm_history = jnp.concatenate([state.ogm_history[1:], new_ogm[None]], axis=0)
+
+    # Update stuck-detection buffer with new target position (ring buffer).
+    new_recent_xy = state.target_recent_xy.at[state.target_recent_idx].set(new_target_xy)
+    new_recent_idx = (state.target_recent_idx + 1) % 12
 
     new_state = state._replace(
         robot_xy=new_robot_xy,
@@ -540,20 +718,25 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
         human_xy=new_h_xy,
         human_vel=new_h_vel,
         ogm_history=new_ogm_history,
+        target_recent_xy=new_recent_xy,
+        target_recent_idx=new_recent_idx,
         step_count=state.step_count + 1,
         key=k_humans,
     )
 
     # 5) Reward + done — MATCHES paper crowd_sim_following.calc_reward()
     target_dist = jnp.linalg.norm(new_target_xy - new_robot_xy)
-    desired_dist = PREFERENCE_DISTANCES[state.pref_index]
+    desired_dist = state.preference_distance
     distance_error = jnp.abs(target_dist - desired_dist)
 
     # --- Collision detection (uses POST-step positions for both robot & humans) ---
+    # Use per-human radii (audit D6) so the collision check matches what
+    # ORCA / LiDAR rendered.
     diffs_h = new_h_xy - new_robot_xy
     h_norm = jnp.linalg.norm(diffs_h, axis=-1)
-    r_rh = collision_radius('robot', cfg) + collision_radius('human', cfg)
-    h_edge = jnp.where(state.human_valid, h_norm - r_rh, jnp.inf)
+    r_robot = collision_radius('robot', cfg)
+    r_rh_per_h = r_robot + state.human_radius_arr                  # (M,)
+    h_edge = jnp.where(state.human_valid, h_norm - r_rh_per_h, jnp.inf)
     min_h_edge = jnp.min(h_edge, initial=jnp.inf)
     min_h_center = jnp.min(jnp.where(state.human_valid, h_norm, jnp.inf), initial=jnp.inf)
     human_collision = min_h_edge < 0.0
@@ -592,18 +775,18 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
         0.0,
     )
 
-    # (d) predictive future-trajectory collision (paper §V eq w/ exp decay)
+    # (d) predictive future-trajectory collision (paper §V eq w/ exp decay).
+    # Audit C7: paper uses every human's predicted positions — no visibility
+    # gate. Only mask by human_valid.
     ks = (jnp.arange(cfg.predict_steps) + 1).astype(jnp.float32) * cfg.time_step  # (K,)
     pred_h = new_h_xy[:, None, :] + new_h_vel[:, None, :] * ks[None, :, None]     # (M, K, 2)
     rel_future = pred_h - new_robot_xy[None, None, :]
     pred_dists = jnp.linalg.norm(rel_future, axis=-1)                              # (M, K)
-    pred_collision = pred_dists < r_rh
+    pred_collision = pred_dists < r_rh_per_h[:, None]
     coeffs = 2.0 ** (jnp.arange(cfg.predict_steps).astype(jnp.float32) + 2.0)
     pen_per_step = cfg.collision_penalty / coeffs
-    cur_h_dist = jnp.linalg.norm(new_h_xy - new_robot_xy, axis=-1)
-    in_range_now = cur_h_dist < lidar_cfg.max_range
     masked = jnp.where(
-        pred_collision & state.human_valid[:, None] & in_range_now[:, None],
+        pred_collision & state.human_valid[:, None],
         pen_per_step[None, :], 0.0,
     )
     reward_future = jnp.min(masked, initial=0.0)

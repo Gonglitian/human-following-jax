@@ -59,7 +59,15 @@ def main():
     ap.add_argument('--gae-lambda', type=float, default=0.95)
     ap.add_argument('--n-rays', type=int, default=720, help='LiDAR rays (1080 for full A1, 720 for fast training)')
     ap.add_argument('--max-human-num', type=int, default=45)
-    ap.add_argument('--human-num', type=int, default=10)
+    # Default human_num follows the stage:
+    #   stage=1: 40 (paper sim.human_num=40, baseline branch)
+    #   stage=2: 30 (paper hf_pt train.py:107 override; audit C12)
+    # If the user passes --human-num explicitly we honor it.
+    ap.add_argument('--human-num', type=int, default=None,
+                    help='Active humans per env. Default: 40 (stage 1) or 30 (stage 2).')
+    ap.add_argument('--stage', type=int, default=1, choices=[1, 2],
+                    help='Training stage: 1 = baseline/guiding-policy; '
+                         '2 = meta (paper pure_rl_meta_guided). Audit C1/C2/C12.')
     ap.add_argument('--n-boxes', type=int, default=6)
     ap.add_argument('--max-steps', type=int, default=200)
     ap.add_argument('--seed', type=int, default=0)
@@ -108,9 +116,15 @@ def main():
           f'(local={local_num_envs}/device)')
 
     # ---- Configs ----
+    # Stage-conditional human_num default (audit C12).
+    if args.human_num is None:
+        human_num = 30 if args.stage == 2 else 40
+    else:
+        human_num = args.human_num
     env_cfg = EnvConfig(
+        stage=args.stage,
         max_human_num=args.max_human_num,
-        human_num=args.human_num,
+        human_num=human_num,
         n_boxes=args.n_boxes,
         max_steps=args.max_steps,
         fixed_pref_index=args.fixed_preference,
