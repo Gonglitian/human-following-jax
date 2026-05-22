@@ -314,10 +314,16 @@ def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
             mean_loss = jax.lax.pmean(mean_loss, axis_name)
         return (params, opt_state, state, obs, key), (mean_reward, mean_loss)
 
-    def train(init_params, init_state, init_obs, key, n_updates):
-        opt_state = optimizer.init(init_params)
-        carry = (init_params, opt_state, init_state, init_obs, key)
+    def train(init_params, init_opt_state, init_state, init_obs, key, n_updates):
+        # The entire (params, opt_state, state, obs, key) carry is now returned
+        # so the host can thread it through chunked calls. Previously only
+        # final params were returned, which meant (a) opt_state was re-init'd
+        # every chunk and (b) state/obs were reset to the initial env_reset on
+        # every chunk — i.e. the agent only ever saw the first num_steps of
+        # each episode regardless of how many updates ran in total.
+        carry = (init_params, init_opt_state, init_state, init_obs, key)
         carry, hist = jax.lax.scan(train_one_update, carry, None, length=n_updates)
-        return carry[0], hist  # final params, (mean_rewards, mean_losses)
+        params, opt_state, state, obs, key = carry
+        return params, opt_state, state, obs, key, hist
 
     return train, optimizer

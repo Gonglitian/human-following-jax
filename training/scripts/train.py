@@ -35,6 +35,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / 'src'))
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from env.crowd_follow_env import EnvConfig, env_reset, env_step
 from env.lidar import LidarConfig, OgmConfig
@@ -136,6 +138,14 @@ def main():
     )
     print(f'[train] wandb mode={args.wandb_mode} run={wandb_run.url if wandb_run else "(none)"}')
 
+    def _safe_wandb_log(payload):
+        """wandb.log that swallows transient network errors so a 7-day run
+        doesn't die from one flaky connection."""
+        try:
+            wandb.log(payload)
+        except Exception as e:
+            print(f'[train] wandb.log failed ({type(e).__name__}): {e}; continuing')
+
     # ---- Vmapped env fns (per-device) ----
     @jax.jit
     def env_reset_v(keys):
@@ -162,6 +172,11 @@ def main():
     print(f'[train] policy params: {n_params:,}')
     wandb.config.update({'policy_params': int(n_params)}, allow_val_change=True)
 
+    # Initialise optimizer state on the *un-replicated* params so that all
+    # leaves (including Optax's rank-0 `count` scalar) have their canonical
+    # shape; we broadcast both pytrees together below, so the scalar count
+    # gets a leading device axis the same way Adam moments do.
+
     def apply_fn(params, obs):
         v, m, ls = model.apply(params, obs)
         return v, m, ls
@@ -177,8 +192,10 @@ def main():
         env_reset_v, env_step_for_ppo, apply_fn, ppo_cfg, axis_name=axis_name,
     )
     if use_pmap:
+        # static_broadcasted_argnums=(5,): n_updates is the 6th positional
+        # arg (params, opt_state, state, obs, key, n_updates).
         train_step = jax.pmap(train_fn, axis_name=axis_name,
-                              static_broadcasted_argnums=(4,))
+                              static_broadcasted_argnums=(5,))
     else:
         train_step = jax.jit(train_fn, static_argnames=('n_updates',))
 
@@ -186,24 +203,53 @@ def main():
     key, k_reset = jax.random.split(key)
     keys = jax.random.split(k_reset, args.num_envs)
     state, obs = env_reset_v(keys)
-    # Reshape (num_envs, ...) → (n_devices, local_num_envs, ...) for pmap
+
+    # Init opt_state on the (still un-replicated) params so all leaves —
+    # including Optax's rank-0 `count` scalar — keep their canonical shape;
+    # the explicit per-device placement below gives each leaf a leading device
+    # axis just like Adam's moment estimates.
+    opt_state = optimizer.init(params)
+
     if use_pmap:
-        def _shard(x):
-            return x.reshape(n_devices, local_num_envs, *x.shape[1:])
-        state = jax.tree_util.tree_map(_shard, state)
-        obs = jax.tree_util.tree_map(_shard, obs)
-        # Replicate params across devices. JAX 0.10 removed
-        # `device_put_replicated`; we broadcast on the host with a leading device
-        # axis, and pmap will scatter it to each local device on first call.
-        def _replicate(x):
-            return jnp.broadcast_to(x, (n_devices,) + x.shape)
-        params = jax.tree_util.tree_map(_replicate, params)
+        # JAX 0.10 removed both `device_put_replicated` and `device_put_sharded`;
+        # the migration recipe is a single `device_put` with a NamedSharding.
+        # We build a 1-D mesh over local devices and shard along its axis,
+        # which is what pmap consumes — each device gets its own slice.
+        mesh = Mesh(np.array(jax.local_devices()), ('devices',))
+        shard_axis0 = NamedSharding(mesh, PartitionSpec('devices'))
+
+        def _shard_across_devices(x):
+            """Split ``(num_envs, ...)`` along axis 0 into one shard per device
+            and physically place each on its target device. Replaces the older
+            "reshape view + let pmap scatter" pattern, which left the
+            un-sharded monolith resident on GPU0 (a 6-20 GB imbalance that
+            grew linearly with num_envs)."""
+            reshaped = x.reshape(n_devices, local_num_envs, *x.shape[1:])
+            return jax.device_put(reshaped, shard_axis0)
+
+        def _replicate_across_devices(x):
+            """Identical copy on every device, no host monolith. Replacement
+            for the removed-in-JAX-0.10 ``device_put_replicated``. We broadcast
+            x along a new leading axis (cheap view), then `device_put` with the
+            shard-along-axis-0 sharding so each device materialises its own
+            copy of x in-place."""
+            broadcasted = jnp.broadcast_to(x, (n_devices,) + x.shape)
+            return jax.device_put(broadcasted, shard_axis0)
+
+        state = jax.tree_util.tree_map(_shard_across_devices, state)
+        obs = jax.tree_util.tree_map(_shard_across_devices, obs)
+        params = jax.tree_util.tree_map(_replicate_across_devices, params)
+        opt_state = jax.tree_util.tree_map(_replicate_across_devices, opt_state)
     print(f'[train] initial state ready '
           f'({"sharded across "+str(n_devices)+" devices" if use_pmap else "single device"})')
 
     # ---- Train! ----
     steps_per_update = args.num_envs * args.num_steps   # global env steps per update
-    total_updates = args.total_timesteps // steps_per_update
+    total_updates = max(args.total_timesteps // steps_per_update, 1)
+    if total_updates * steps_per_update < args.total_timesteps:
+        print(f'[train] warn: total_timesteps {args.total_timesteps:,} not divisible '
+              f'by steps_per_update {steps_per_update:,}; running {total_updates} updates '
+              f'({total_updates * steps_per_update:,} steps)')
     print(f'[train] {total_updates} updates × {steps_per_update} env steps = '
           f'{total_updates * steps_per_update:,} total')
 
@@ -217,24 +263,27 @@ def main():
     print('[train] compiling first update...')
     t0 = time.perf_counter()
     key, k_warm = jax.random.split(key)
-    final_params, hist = train_step(params, state, obs, _make_run_keys(k_warm), 1)
+    params, opt_state, state, obs, _last_key, hist = train_step(
+        params, opt_state, state, obs, _make_run_keys(k_warm), 1
+    )
     jax.block_until_ready(hist[0])
     compile_time = time.perf_counter() - t0
     print(f'[train] first update + compile: {compile_time:.1f}s')
-    wandb.log({'compile_time_s': compile_time, 'update': 0})
+    _safe_wandb_log({'compile_time_s': compile_time, 'update': 0})
 
     # Run remaining updates in chunks for logging
     chunk = args.log_interval
     log_rows = []
     overall_t0 = time.perf_counter()
     n_remaining = total_updates - 1
-    params = final_params
     update_idx = 1
     while n_remaining > 0:
         this = min(chunk, n_remaining)
         key, k_run = jax.random.split(key)
         t_chunk = time.perf_counter()
-        params, hist = train_step(params, state, obs, _make_run_keys(k_run), this)
+        params, opt_state, state, obs, _last_key, hist = train_step(
+            params, opt_state, state, obs, _make_run_keys(k_run), this
+        )
         rewards, losses = hist
         jax.block_until_ready(rewards)
         dt = time.perf_counter() - t_chunk
@@ -247,7 +296,7 @@ def main():
               f'rew={mean_r:+.3f} loss={mean_l:+.3f} | '
               f'{sps:.0f} env steps/sec | chunk {dt:.1f}s')
         log_rows.append((update_idx, mean_r, mean_l, sps))
-        wandb.log({
+        _safe_wandb_log({
             'reward/mean': mean_r,
             'loss/mean': mean_l,
             'perf/env_steps_per_sec': sps,
@@ -259,13 +308,18 @@ def main():
         n_remaining -= this
 
     total_dt = time.perf_counter() - overall_t0
-    total_env_steps = (total_updates - 1) * steps_per_update
+    # We ran 1 warmup update + (total_updates - 1) chunked updates = total_updates,
+    # but `total_dt` only times the chunked portion (compile cost is separate),
+    # so divide by (total_updates - 1) for the steady-state throughput.
+    total_env_steps = total_updates * steps_per_update
+    chunked_env_steps = max(total_updates - 1, 0) * steps_per_update
+    sps_steady = chunked_env_steps / total_dt if total_dt > 0 else 0.0
     print(f'\n[train] ===== DONE =====')
-    print(f'[train] {total_updates} updates, {total_env_steps:,} env steps, {total_dt:.1f}s total')
-    print(f'[train] effective throughput: {total_env_steps / total_dt:.0f} env steps/sec')
+    print(f'[train] {total_updates} updates, {total_env_steps:,} env steps total, {total_dt:.1f}s chunked')
+    print(f'[train] steady-state throughput: {sps_steady:.0f} env steps/sec')
     wandb.summary['total_env_steps'] = int(total_env_steps)
     wandb.summary['total_time_s'] = float(total_dt)
-    wandb.summary['mean_throughput_sps'] = float(total_env_steps / total_dt)
+    wandb.summary['mean_throughput_sps'] = float(sps_steady)
 
     # Un-replicate params before pickling (all replicas hold identical values
     # after pmean-synced training; take device-0 slice).
@@ -285,12 +339,18 @@ def main():
 
     # Push final ckpt as a W&B artifact (skipped in disabled/offline modes to keep it cheap)
     if args.wandb_mode == 'online':
-        art = wandb.Artifact(name=f'final-params-{ts}', type='model')
-        art.add_file(str(out_dir / 'params.pkl'))
-        art.add_file(str(out_dir / 'log.csv'))
-        art.add_file(str(out_dir / 'args.json'))
-        wandb.log_artifact(art)
-    wandb.finish()
+        try:
+            art = wandb.Artifact(name=f'final-params-{ts}', type='model')
+            art.add_file(str(out_dir / 'params.pkl'))
+            art.add_file(str(out_dir / 'log.csv'))
+            art.add_file(str(out_dir / 'args.json'))
+            wandb.log_artifact(art)
+        except Exception as e:
+            print(f'[train] artifact upload failed ({type(e).__name__}): {e}')
+    try:
+        wandb.finish()
+    except Exception as e:
+        print(f'[train] wandb.finish failed: {e}')
 
 
 if __name__ == '__main__':

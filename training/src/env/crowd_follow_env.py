@@ -73,6 +73,31 @@ class EnvConfig(NamedTuple):
 PREFERENCE_DISTANCES = jnp.array([1.37, 1.90, 2.29, 3.31, 3.80])
 
 
+def collision_radius(entity_kind: str, cfg: EnvConfig) -> float:
+    """Single source of truth for an entity's collision-body radius.
+
+    Both LiDAR rendering (``_humans_as_circles``) and the dynamics step's
+    collision / discomfort / future-collision checks must agree on the radius
+    of each entity — otherwise the agent sees a different-sized obstacle than
+    the one that actually causes a termination, which is a silent training
+    bug. Every site that needs a radius must come through this function.
+
+    Args:
+        entity_kind: ``"robot"``, ``"human"``, or ``"target"`` (the target is
+            a special human and shares its footprint).
+        cfg: env config (contains the underlying numerical values).
+
+    Returns:
+        Python float (NOT a JAX array) — resolved at trace time so JIT/vmap
+        treat it as a compile-time constant.
+    """
+    if entity_kind == 'robot':
+        return cfg.robot_radius
+    if entity_kind in ('human', 'target'):
+        return cfg.human_radius
+    raise ValueError(f'Unknown entity_kind for collision: {entity_kind!r}')
+
+
 # ----- State -----------------------------------------------------------------
 class EnvState(NamedTuple):
     """Per-env dynamic state. Vmap over leading batch axis."""
@@ -213,10 +238,15 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
 def _humans_as_circles(target_xy, human_xys, human_valid, cfg):
     """Stack target + valid humans as ``(M+1, 3)`` circle obstacles for LiDAR.
 
-    Invalid humans get radius 0 (no LiDAR return).
+    Radii MUST come from :func:`collision_radius` so the LiDAR-rendered
+    footprint matches what the env's collision check uses; otherwise the
+    agent learns to avoid the wrong-sized obstacle. Invalid humans get
+    radius 0 (no LiDAR return).
     """
-    target_circle = jnp.array([[target_xy[0], target_xy[1], cfg.robot_radius]])  # treat target like a person
-    radii = jnp.where(human_valid, cfg.robot_radius, 0.0)
+    r_target = collision_radius('target', cfg)
+    r_human = collision_radius('human', cfg)
+    target_circle = jnp.array([[target_xy[0], target_xy[1], r_target]])
+    radii = jnp.where(human_valid, r_human, 0.0)
     human_circles = jnp.concatenate([human_xys, radii[:, None]], axis=-1)
     return jnp.concatenate([target_circle, human_circles], axis=0)
 
@@ -228,7 +258,7 @@ def build_obs(state: EnvState, cfg: EnvConfig,
     # robot_node: (1, 7) px, py, r, gx, gy, v_pref, theta
     robot_node = jnp.array([
         state.robot_xy[0], state.robot_xy[1],
-        cfg.robot_radius,
+        collision_radius('robot', cfg),
         state.target_xy[0], state.target_xy[1],  # gx, gy = current target pos
         cfg.robot_v_pref,
         state.robot_yaw,
@@ -364,9 +394,8 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     # diffs uses NEW human positions (was bug: previously used stale state.human_xy)
     diffs_h = new_h_xy - new_robot_xy
     h_norm = jnp.linalg.norm(diffs_h, axis=-1)
-    h_edge = jnp.where(state.human_valid,
-                       h_norm - cfg.robot_radius - cfg.human_radius,
-                       jnp.inf)
+    r_rh = collision_radius('robot', cfg) + collision_radius('human', cfg)
+    h_edge = jnp.where(state.human_valid, h_norm - r_rh, jnp.inf)
     min_h_edge = jnp.min(h_edge, initial=jnp.inf)
     min_h_center = jnp.min(jnp.where(state.human_valid, h_norm, jnp.inf), initial=jnp.inf)
     human_collision = min_h_edge < 0.0
@@ -379,7 +408,7 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     ny = jnp.clip(new_robot_xy[1], state.boxes[:, 1], state.boxes[:, 3])
     box_dists = jnp.linalg.norm(new_robot_xy[None] - jnp.stack([nx, ny], axis=-1), axis=-1)
     min_box = jnp.min(box_dists, initial=jnp.inf)
-    obstacle_dmin = min_box - cfg.robot_radius   # edge-to-edge clearance
+    obstacle_dmin = min_box - collision_radius('robot', cfg)   # edge-to-edge clearance
     box_collision = obstacle_dmin < 0.0
 
     collision = human_collision | box_collision | target_lost
@@ -412,7 +441,7 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     pred_h = new_h_xy[:, None, :] + new_h_vel[:, None, :] * ks[None, :, None]     # (M, K, 2)
     rel_future = pred_h - new_robot_xy[None, None, :]
     pred_dists = jnp.linalg.norm(rel_future, axis=-1)                              # (M, K)
-    pred_collision = pred_dists < (cfg.robot_radius + cfg.human_radius)
+    pred_collision = pred_dists < r_rh
     coeffs = 2.0 ** (jnp.arange(cfg.predict_steps).astype(jnp.float32) + 2.0)      # 4, 8, 16, 32, 64
     pen_per_step = cfg.collision_penalty / coeffs                                  # negative
     masked = jnp.where(pred_collision & state.human_valid[:, None],
