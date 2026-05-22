@@ -1,24 +1,10 @@
-"""Social-force human dynamics (replaces RVO2).
+"""[DEPRECATED] Helbing social-force human dynamics — kept for diff reference.
 
-Why not RVO2?
-  RVO2 is a C++ library (``rvo2-python``) with mutable per-agent state held
-  in C++ objects — impossible to vmap across thousands of envs on GPU.
-
-What we do instead:
-  Helbing-style social force model. Each human computes acceleration as the
-  sum of:
-    (i)  a goal-pulling force toward their assigned waypoint, and
-    (ii) repulsive forces from other humans, from the robot, and from
-         static obstacles (axis-aligned boxes).
-
-  All ops are pure JAX, vmappable over (n_envs, n_humans).
-
-Fidelity vs. RVO:
-  Trajectories will differ from RVO in detail (RVO gives more "polite"
-  cooperative avoidance), but the macroscopic behavior — humans walk
-  toward goals, deflect around obstacles and each other — is preserved.
-  The downstream policy only sees LiDAR + relative human positions,
-  so it should generalize.
+As of the ``feat/env-fidelity-upgrade`` branch the env uses proper ORCA
+(:mod:`env.jax_orca`) instead. ``HumanConfig`` is still imported by
+``crowd_follow_env`` and ``scripts/train.py`` so the radius / desired_speed
+fields remain in use; ``step_one_human`` / ``step_all_humans`` are no longer
+called.
 """
 
 from __future__ import annotations
