@@ -276,20 +276,27 @@ def build_obs(state: EnvState, cfg: EnvConfig,
     spatial_edges_unsorted = rel.reshape(cfg.max_human_num, -1).astype(jnp.float32)
 
     # Distance for sort + in-range gate. Invalid humans get +inf so they sink
-    # to the end. Out-of-range humans also pushed to end and replaced with
-    # sentinel 15.0 (matches paper crowd_sim_following.py:667-668).
+    # to the end; out-of-range humans go the same way.
     cur_dist = jnp.linalg.norm(state.human_xy - state.robot_xy, axis=-1)
     in_range = cur_dist < lidar_cfg.max_range
     visible = state.human_valid & in_range
     sort_key = jnp.where(visible, cur_dist, jnp.inf)
     order = jnp.argsort(sort_key)
     spatial_edges_sorted = spatial_edges_unsorted[order]
-    # Replace invisible (now at the end) with sentinel 15
     visible_sorted = visible[order]
-    spatial_edges = jnp.where(visible_sorted[:, None], spatial_edges_sorted, 15.0)
+    # 0-pad invisible/out-of-range slots (paper convention). The policy's
+    # attention mask drops these slots so the numerical value would not
+    # affect the attended output regardless — but 0-pad keeps the Dense
+    # input statistics paper-aligned and matches typical pre-trained init.
+    spatial_edges = jnp.where(visible_sorted[:, None], spatial_edges_sorted, 0.0)
 
-    # detected_human_num: count of valid + within sensor_range (floor at 1, L1 fix)
-    detected = jnp.maximum(jnp.sum(visible).astype(jnp.float32), 1.0)[None]
+    # True count of visible humans. Previously floored at 1 (a legacy guard
+    # from the PyTorch implementation which divided by `detected` in an LSTM
+    # path that doesn't exist here). The only consumer in this JAX rewrite
+    # is the attention mask ``idx < det`` in ITMetaPolicy; the always-true
+    # robot/target/obstacle prefix gives every query at least 3 keys to
+    # attend to, so det=0 is safe (no NaN softmax).
+    detected = jnp.sum(visible).astype(jnp.float32)[None]
 
     # target_human_traj: (12,) predicted target xy
     target_rel = (state.target_xy[None, :] +
@@ -444,8 +451,16 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     pred_collision = pred_dists < r_rh
     coeffs = 2.0 ** (jnp.arange(cfg.predict_steps).astype(jnp.float32) + 2.0)      # 4, 8, 16, 32, 64
     pen_per_step = cfg.collision_penalty / coeffs                                  # negative
-    masked = jnp.where(pred_collision & state.human_valid[:, None],
-                       pen_per_step[None, :], 0.0)
+    # Gate on in-LiDAR-range (post-step distance): only penalise predicted
+    # collisions with humans the agent can actually perceive. Penalising for
+    # invisible threats teaches the policy to behave defensively for events
+    # it has no sensory evidence of.
+    cur_h_dist = jnp.linalg.norm(new_h_xy - new_robot_xy, axis=-1)
+    in_range_now = cur_h_dist < lidar_cfg.max_range
+    masked = jnp.where(
+        pred_collision & state.human_valid[:, None] & in_range_now[:, None],
+        pen_per_step[None, :], 0.0,
+    )
     reward_future = jnp.min(masked, initial=0.0)
 
     reward = reward_terminal + reward_discomfort_h + reward_discomfort_o + reward_future
