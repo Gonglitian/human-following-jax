@@ -29,7 +29,10 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from .lidar import LidarConfig, OgmConfig, simulate_scan, rasterize_ogm, make_angles
+from .lidar import (
+    LidarConfig, OgmConfig, simulate_scan, rasterize_ogm,
+    rasterize_filtered_ogm, make_angles,
+)
 from .human_dynamics import HumanConfig  # kept for back-compat (HumanConfig still has radius/desired_speed used by callers)
 from .jax_orca import OrcaConfig, apply_orca
 from .jax_polygons import (
@@ -378,12 +381,17 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
 
     obstacle_segments = _polygons_to_segments(polygons, n_verts, valid_polygons)
 
-    # ---- Initial OGM: STATIC-ONLY scan (audit D8) ----
-    static_circles = jnp.empty((0, 3), dtype=jnp.float32)
-    scan = simulate_scan(robot_xy, robot_yaw0,
-                         polygons, n_verts, valid_polygons,
-                         static_circles, lidar_cfg)
-    ogm0 = rasterize_ogm(scan, ogm_cfg, lidar_cfg)
+    # ---- Initial filtered OGM (audit D4 + D8 extended) ----
+    # Run dual scan (full = polygons + legs, static = polygons only) and
+    # filter occupied cells by agreement. At reset, humans start with
+    # zero velocity so leg orientation is taken from goal direction.
+    h_zero_vel = jnp.zeros_like(h_xys)
+    ogm0 = _filtered_ogm_step(
+        robot_xy, robot_yaw0, polygons, n_verts, valid_polygons,
+        target_xy, jnp.zeros(2), target_goal,
+        h_xys, h_zero_vel, h_goals, valid,
+        lidar_cfg, ogm_cfg,
+    )
     ogm_hist = jnp.stack([ogm0] * ogm_cfg.history_len, axis=0)
 
     initial_target_dist = jnp.linalg.norm(target_xy - robot_xy)
@@ -447,6 +455,108 @@ def _humans_as_circles(target_xy, human_xys, human_valid, cfg,
         radii = jnp.where(human_valid, human_radii, 0.0)
     human_circles = jnp.concatenate([human_xys, radii[:, None]], axis=-1)
     return jnp.concatenate([target_circle, human_circles], axis=0)
+
+
+# Paper LiDAR leg-rendering constants (audit D4).
+# crowd_sim/envs/utils/lidar_sensor.py:369 / config.py:135-136
+_LEG_RADIUS = 0.05
+_LEG_SEPARATION = 0.15
+
+
+def _human_theta(vel: jax.Array, goal_xy: jax.Array, agent_xy: jax.Array,
+                 eps: float = 1e-3) -> jax.Array:
+    """Heading angle for a moving agent.
+
+    Paper's lidar_sensor.py uses ``human_theta`` directly (passed in from
+    the human's state). For stationary humans (|v| < eps) we fall back to
+    the goal direction, which matches what a planning-based ORCA agent
+    would face. Both inputs broadcast — pass shapes ``(*..., 2)`` and get
+    ``(*...,)`` thetas.
+    """
+    speed = jnp.linalg.norm(vel, axis=-1)
+    theta_vel = jnp.arctan2(vel[..., 1], vel[..., 0])
+    goal_diff = goal_xy - agent_xy
+    theta_goal = jnp.arctan2(goal_diff[..., 1], goal_diff[..., 0])
+    return jnp.where(speed > eps, theta_vel, theta_goal)
+
+
+def _humans_as_legs(target_xy: jax.Array, target_vel: jax.Array,
+                    target_goal: jax.Array,
+                    human_xy: jax.Array, human_vel: jax.Array,
+                    human_goal: jax.Array, human_valid: jax.Array,
+                    leg_radius: float = _LEG_RADIUS,
+                    leg_separation: float = _LEG_SEPARATION) -> jax.Array:
+    """Render target + all humans as 2-leg circles per agent (audit D4).
+
+    Each agent contributes 2 small circles of ``leg_radius`` (paper: 0.05 m)
+    offset by ``±leg_separation/2`` (paper: 0.15 m) perpendicular to the
+    agent's heading direction. Matches ``lidar_sensor.py:367-376`` exactly.
+
+    Returns ``(2*(M+1), 3)`` array of ``[cx, cy, r]`` circles. Invalid
+    humans get ``r=0`` so they don't return any LiDAR hit.
+    """
+    half_sep = leg_separation / 2.0
+
+    # ---- Target legs ----
+    t_theta = _human_theta(target_vel, target_goal, target_xy)
+    t_sin = jnp.sin(t_theta)
+    t_cos = jnp.cos(t_theta)
+    t_left = jnp.stack([target_xy[0] - half_sep * t_sin,
+                        target_xy[1] + half_sep * t_cos])
+    t_right = jnp.stack([target_xy[0] + half_sep * t_sin,
+                         target_xy[1] - half_sep * t_cos])
+    r_t = jnp.asarray(leg_radius, dtype=t_left.dtype)
+    t_legs = jnp.stack([
+        jnp.concatenate([t_left, r_t[None]]),
+        jnp.concatenate([t_right, r_t[None]]),
+    ], axis=0)                                                 # (2, 3)
+
+    # ---- Human legs ----
+    h_theta = _human_theta(human_vel, human_goal, human_xy)    # (M,)
+    h_sin = jnp.sin(h_theta)
+    h_cos = jnp.cos(h_theta)
+    h_left = jnp.stack([human_xy[..., 0] - half_sep * h_sin,
+                        human_xy[..., 1] + half_sep * h_cos], axis=-1)
+    h_right = jnp.stack([human_xy[..., 0] + half_sep * h_sin,
+                         human_xy[..., 1] - half_sep * h_cos], axis=-1)
+    h_r = jnp.where(human_valid, leg_radius, 0.0)              # (M,)
+    h_left_circ = jnp.concatenate([h_left, h_r[:, None]], axis=-1)
+    h_right_circ = jnp.concatenate([h_right, h_r[:, None]], axis=-1)
+    h_legs = jnp.concatenate([h_left_circ, h_right_circ], axis=0)  # (2M, 3)
+
+    return jnp.concatenate([t_legs, h_legs], axis=0)           # (2*(M+1), 3)
+
+
+def _filtered_ogm_step(robot_xy: jax.Array, robot_yaw: jax.Array,
+                       polygons: jax.Array, n_verts: jax.Array,
+                       valid_polygons: jax.Array,
+                       target_xy: jax.Array, target_vel: jax.Array,
+                       target_goal: jax.Array,
+                       human_xy: jax.Array, human_vel: jax.Array,
+                       human_goal: jax.Array, human_valid: jax.Array,
+                       lidar_cfg: LidarConfig,
+                       ogm_cfg: OgmConfig) -> jax.Array:
+    """Paper-fidelity filtered OGM (audit D4 + D8 extended).
+
+    Runs two LiDAR scans:
+    * ``scan_full``: includes target + humans rendered as 2 leg-circles each.
+    * ``scan_static``: polygons only (no dynamic obstacles).
+
+    Then ``rasterize_filtered_ogm`` produces the 3-value grid {-1, 0, +1}
+    by marking endpoints as occupied only where the two scans agree
+    within 0.1 m — humans are filtered out, and walls occluded by humans
+    stay UNKNOWN rather than being recovered from the static scan.
+    """
+    leg_circles = _humans_as_legs(target_xy, target_vel, target_goal,
+                                  human_xy, human_vel, human_goal, human_valid)
+    scan_full = simulate_scan(robot_xy, robot_yaw,
+                              polygons, n_verts, valid_polygons,
+                              leg_circles, lidar_cfg)
+    static_circles = jnp.empty((0, 3), dtype=jnp.float32)
+    scan_static = simulate_scan(robot_xy, robot_yaw,
+                                polygons, n_verts, valid_polygons,
+                                static_circles, lidar_cfg)
+    return rasterize_filtered_ogm(scan_full, scan_static, ogm_cfg, lidar_cfg)
 
 
 def _rotate_xy(xy: jax.Array, cos_t: jax.Array, sin_t: jax.Array) -> jax.Array:
@@ -647,6 +757,12 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
              human_cfg: HumanConfig) -> tuple[EnvState, dict, jax.Array, jax.Array, dict]:
     """Single env step.
 
+    Paper-fidelity ordering (audit C11): ``calc_reward`` is invoked BEFORE
+    applying the action. The reward returned for step *t* is therefore
+    ``R(s_t, a_t)`` evaluated on the PRE-step state ``s_t`` — matching
+    ``crowd_sim_following.py:step()`` which calls ``calc_reward`` at line
+    858 *before* ``self.robot.step(action)`` at line 861.
+
     Args:
         key: PRNG for this step (target re-goal sampling).
         state: previous EnvState.
@@ -657,29 +773,107 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     """
     dt = cfg.time_step
 
-    # 1) Robot: L2-norm clip to v_pref (matches paper srnn.py:28-33)
+    # ==========================================================================
+    # (1) Reward computation on PRE-step state (audit C11).
+    #     Matches paper crowd_sim_following.calc_reward() which reads
+    #     self.robot.px, self.target_human.px, human.px BEFORE robot.step.
+    # ==========================================================================
+    target_dist = jnp.linalg.norm(state.target_xy - state.robot_xy)
+    desired_dist = state.preference_distance
+    distance_error = jnp.abs(target_dist - desired_dist)
+
+    r_robot = collision_radius('robot', cfg)
+    diffs_h = state.human_xy - state.robot_xy
+    h_norm = jnp.linalg.norm(diffs_h, axis=-1)
+    r_rh_per_h = r_robot + state.human_radius_arr                  # (M,)
+    h_edge = jnp.where(state.human_valid, h_norm - r_rh_per_h, jnp.inf)
+    min_h_edge = jnp.min(h_edge, initial=jnp.inf)
+    min_h_center = jnp.min(jnp.where(state.human_valid, h_norm, jnp.inf), initial=jnp.inf)
+    human_collision = min_h_edge < 0.0
+
+    target_lost = target_dist > cfg.follow_distance_max
+
+    min_obs_sd = _min_polygon_clearance(
+        state.robot_xy, state.polygons, state.n_verts, state.valid_polygons,
+    )
+    obstacle_dmin = min_obs_sd - r_robot
+    box_collision = obstacle_dmin < 0.0
+    min_box = jnp.maximum(min_obs_sd, 0.0)
+
+    collision = human_collision | box_collision | target_lost
+    # Paper: ``self.global_time >= self.time_limit - 1`` evaluated PRE-increment.
+    # ``state.step_count`` is the count BEFORE this step (i.e. paper's
+    # pre-increment step idx), so the matching test is ``>= max_steps - 1``.
+    timeout = state.step_count >= cfg.max_steps - 1
+    success = timeout & ~collision
+
+    reward_terminal = jnp.where(collision, cfg.collision_penalty,
+                                jnp.where(success, cfg.success_reward, 0.0))
+
+    reward_discomfort_h = jnp.where(
+        min_h_edge < cfg.discomfort_dist_human,
+        (min_h_edge - cfg.discomfort_dist_human) * cfg.discomfort_penalty_factor * cfg.time_step,
+        0.0,
+    )
+
+    reward_discomfort_o = jnp.where(
+        obstacle_dmin < cfg.discomfort_dist_obstacle,
+        (obstacle_dmin - cfg.discomfort_dist_obstacle) * cfg.discomfort_penalty_factor * cfg.time_step,
+        0.0,
+    )
+
+    # Future-trajectory collision: paper uses ``self.human_future_traj`` which
+    # was generated from PRE-step humans via constant-velocity extrapolation.
+    # Audit C7: no in-range gate; mask only by human_valid.
+    ks = (jnp.arange(cfg.predict_steps) + 1).astype(jnp.float32) * cfg.time_step  # (K,)
+    pred_h = state.human_xy[:, None, :] + state.human_vel[:, None, :] * ks[None, :, None]
+    rel_future = pred_h - state.robot_xy[None, None, :]
+    pred_dists = jnp.linalg.norm(rel_future, axis=-1)                            # (M, K)
+    pred_collision = pred_dists < r_rh_per_h[:, None]
+    coeffs = 2.0 ** (jnp.arange(cfg.predict_steps).astype(jnp.float32) + 2.0)
+    pen_per_step = cfg.collision_penalty / coeffs
+    masked = jnp.where(
+        pred_collision & state.human_valid[:, None],
+        pen_per_step[None, :], 0.0,
+    )
+    reward_future = jnp.min(masked, initial=0.0)
+
+    # Potential-based shaping (Ng et al. 1999) evaluated at PRE-step state.
+    potential_cur = -jnp.abs(target_dist - desired_dist)
+    reward_potential = cfg.potential_reward_weight * (potential_cur - state.prev_potential)
+
+    reward = (reward_terminal + reward_discomfort_h + reward_discomfort_o
+              + reward_future + reward_potential)
+    done = collision | timeout
+
+    # ==========================================================================
+    # (2) Apply actions and advance the state.
+    # ==========================================================================
+    # 2a) Robot: L2-norm clip to v_pref (matches paper srnn.py:28-33).
     speed = jnp.linalg.norm(action) + 1e-6
     scale = jnp.minimum(1.0, cfg.robot_v_pref / speed)
     new_robot_vel = action * scale
     new_robot_xy = state.robot_xy + new_robot_vel * dt
     new_robot_yaw = jnp.arctan2(new_robot_vel[1], new_robot_vel[0])
 
-    # 2) Target re-goal — audit C10:
-    #    threshold = human radius (0.2), OR is_stuck.
-    #    is_stuck: cumulative displacement over last 12 positions (3.0s) < 0.5 m.
-    k1, k_humans = jax.random.split(key, 2)
-    dist_to_goal = jnp.linalg.norm(state.target_goal - state.target_xy) + 1e-6
-    reached = dist_to_goal < 0.2
+    # 2b) Run ORCA over target + all humans (NO robot — audit C8). Use the
+    # CURRENT target_goal (paper's target re-goal happens after the step,
+    # not before).
+    new_target_xy, new_target_vel, new_h_xy, new_h_vel = _step_humans_orca(
+        state.target_xy, state.target_vel, state.target_goal,
+        state.human_xy, state.human_vel, state.human_goal, state.human_valid,
+        state.human_radius_arr, state.human_v_pref_arr,
+        state.obstacle_segments, cfg, human_cfg,
+    )
 
-    # Stuck detection over the recent buffer. Use sum-of-step displacements,
-    # which corresponds to the paper's "distance_moved < 0.5 m over 3 s".
+    # 2c) Target re-goal AFTER the step (audit C10, matches paper hf_pt:916-937).
+    k1, k_humans = jax.random.split(key, 2)
+    dist_to_goal = jnp.linalg.norm(state.target_goal - new_target_xy) + 1e-6
+    reached = dist_to_goal < 0.2
     deltas = jnp.diff(state.target_recent_xy, axis=0)            # (11, 2)
     cum_disp = jnp.sum(jnp.linalg.norm(deltas, axis=-1))         # scalar
-    # Only consider "stuck" after the buffer has been filled (step_count >= 12)
-    # so the early-episode zeros don't trigger a spurious re-goal.
     buffer_filled = state.step_count >= 12
     is_stuck = buffer_filled & (cum_disp < 0.5)
-
     new_goal_proposal = _sample_free(
         k1, state.polygons, state.n_verts, state.valid_polygons,
         state.region_aabbs, cfg,
@@ -687,21 +881,17 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     needs_regoal = reached | is_stuck
     new_target_goal = jnp.where(needs_regoal, new_goal_proposal, state.target_goal)
 
-    # 3) Run ORCA over target + all humans (NO robot — audit C8). Per-human
-    #    radii and v_pref come from state arrays (audit D6/D7).
-    new_target_xy, new_target_vel, new_h_xy, new_h_vel = _step_humans_orca(
-        state.target_xy, state.target_vel, new_target_goal,
-        state.human_xy, state.human_vel, state.human_goal, state.human_valid,
-        state.human_radius_arr, state.human_v_pref_arr,
-        state.obstacle_segments, cfg, human_cfg,
+    # 2d) Recompute LiDAR + OGM via the paper-fidelity dual-scan filter
+    #     (audit D4 + D8 extended): full scan includes 2-leg circles per
+    #     human/target; static scan polygons only; cells are marked occupied
+    #     ONLY where the two distances agree within 0.1 m.
+    new_ogm = _filtered_ogm_step(
+        new_robot_xy, new_robot_yaw,
+        state.polygons, state.n_verts, state.valid_polygons,
+        new_target_xy, new_target_vel, new_target_goal,
+        new_h_xy, new_h_vel, state.human_goal, state.human_valid,
+        lidar_cfg, ogm_cfg,
     )
-
-    # 4) Recompute LiDAR + OGM. Audit D8: OGM must be STATIC-ONLY.
-    static_circles = jnp.empty((0, 3), dtype=jnp.float32)
-    scan_static = simulate_scan(new_robot_xy, new_robot_yaw,
-                                state.polygons, state.n_verts, state.valid_polygons,
-                                static_circles, lidar_cfg)
-    new_ogm = rasterize_ogm(scan_static, ogm_cfg, lidar_cfg)
     new_ogm_history = jnp.concatenate([state.ogm_history[1:], new_ogm[None]], axis=0)
 
     # Update stuck-detection buffer with new target position (ring buffer).
@@ -722,84 +912,8 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
         target_recent_idx=new_recent_idx,
         step_count=state.step_count + 1,
         key=k_humans,
+        prev_potential=potential_cur,
     )
-
-    # 5) Reward + done — MATCHES paper crowd_sim_following.calc_reward()
-    target_dist = jnp.linalg.norm(new_target_xy - new_robot_xy)
-    desired_dist = state.preference_distance
-    distance_error = jnp.abs(target_dist - desired_dist)
-
-    # --- Collision detection (uses POST-step positions for both robot & humans) ---
-    # Use per-human radii (audit D6) so the collision check matches what
-    # ORCA / LiDAR rendered.
-    diffs_h = new_h_xy - new_robot_xy
-    h_norm = jnp.linalg.norm(diffs_h, axis=-1)
-    r_robot = collision_radius('robot', cfg)
-    r_rh_per_h = r_robot + state.human_radius_arr                  # (M,)
-    h_edge = jnp.where(state.human_valid, h_norm - r_rh_per_h, jnp.inf)
-    min_h_edge = jnp.min(h_edge, initial=jnp.inf)
-    min_h_center = jnp.min(jnp.where(state.human_valid, h_norm, jnp.inf), initial=jnp.inf)
-    human_collision = min_h_edge < 0.0
-
-    target_lost = target_dist > cfg.follow_distance_max
-
-    # Obstacle collision: polygon signed distance (positive outside, negative inside).
-    # ``obstacle_dmin`` is the edge-to-edge clearance from the robot's circle
-    # to the nearest polygon edge. Negative = penetration.
-    min_obs_sd = _min_polygon_clearance(
-        new_robot_xy, state.polygons, state.n_verts, state.valid_polygons,
-    )
-    obstacle_dmin = min_obs_sd - collision_radius('robot', cfg)
-    box_collision = obstacle_dmin < 0.0
-    # ``min_box`` is exposed in info for compat with prior logging; use SDF
-    # value (clamped to >=0 for inside-polygon penetration cases).
-    min_box = jnp.maximum(min_obs_sd, 0.0)
-
-    collision = human_collision | box_collision | target_lost
-    timeout = new_state.step_count >= cfg.max_steps
-    success = timeout & ~collision
-
-    # --- Reward terms (paper crowd_sim_following.py:992-1062) ---
-    reward_terminal = jnp.where(collision, cfg.collision_penalty,
-                                jnp.where(success, cfg.success_reward, 0.0))
-
-    reward_discomfort_h = jnp.where(
-        min_h_edge < cfg.discomfort_dist_human,
-        (min_h_edge - cfg.discomfort_dist_human) * cfg.discomfort_penalty_factor * cfg.time_step,
-        0.0,
-    )
-
-    reward_discomfort_o = jnp.where(
-        obstacle_dmin < cfg.discomfort_dist_obstacle,
-        (obstacle_dmin - cfg.discomfort_dist_obstacle) * cfg.discomfort_penalty_factor * cfg.time_step,
-        0.0,
-    )
-
-    # (d) predictive future-trajectory collision (paper §V eq w/ exp decay).
-    # Audit C7: paper uses every human's predicted positions — no visibility
-    # gate. Only mask by human_valid.
-    ks = (jnp.arange(cfg.predict_steps) + 1).astype(jnp.float32) * cfg.time_step  # (K,)
-    pred_h = new_h_xy[:, None, :] + new_h_vel[:, None, :] * ks[None, :, None]     # (M, K, 2)
-    rel_future = pred_h - new_robot_xy[None, None, :]
-    pred_dists = jnp.linalg.norm(rel_future, axis=-1)                              # (M, K)
-    pred_collision = pred_dists < r_rh_per_h[:, None]
-    coeffs = 2.0 ** (jnp.arange(cfg.predict_steps).astype(jnp.float32) + 2.0)
-    pen_per_step = cfg.collision_penalty / coeffs
-    masked = jnp.where(
-        pred_collision & state.human_valid[:, None],
-        pen_per_step[None, :], 0.0,
-    )
-    reward_future = jnp.min(masked, initial=0.0)
-
-    # Potential-based shaping (Ng et al. 1999)
-    potential_cur = -jnp.abs(target_dist - desired_dist)
-    reward_potential = cfg.potential_reward_weight * (potential_cur - state.prev_potential)
-
-    reward = (reward_terminal + reward_discomfort_h + reward_discomfort_o
-              + reward_future + reward_potential)
-    done = collision | timeout
-
-    new_state = new_state._replace(prev_potential=potential_cur)
 
     info = {
         'target_dist': target_dist,

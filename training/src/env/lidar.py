@@ -27,11 +27,12 @@ from .jax_polygons import ray_cast_polygons
 
 
 class LidarConfig(NamedTuple):
-    # Paper config (audit D2): lidar.max_range = 5.0, robot.sensor_range = 5.
-    # Using 12 m corrupts OGM hit-vs-maxed-out detection — cells 6m away get
-    # flagged as hits in JAX but max-outs in paper. OGM grid 50 x 50 @ 0.2m =
-    # 10m x 10m view, so max_range=5 m (radius) is the safe paper-aligned bound.
-    n_rays: int = 1080         # SLAMTEC A1 native angular resolution
+    # Paper config (audit D1, D2): lidar.n_angles = 360, lidar.max_range = 5.0,
+    # robot.sensor_range = 5. Using 12 m corrupts OGM hit-vs-maxed-out
+    # detection — cells 6m away get flagged as hits in JAX but max-outs in
+    # paper. OGM grid 50 x 50 @ 0.2m = 10m x 10m view, so max_range=5 m
+    # (radius) is the safe paper-aligned bound.
+    n_rays: int = 360          # paper: lidar.n_angles = 360 (D1)
     max_range: float = 5.0     # m  (paper-fidelity; was 12.0)
     angle_min: float = -jnp.pi
     angle_max: float = jnp.pi
@@ -123,6 +124,78 @@ def rasterize_ogm(scan: jax.Array, cfg: OgmConfig, lidar_cfg: LidarConfig) -> ja
     ones = jnp.where(valid, jnp.int8(1), jnp.int8(0))
     grid_flat = grid_flat.at[jnp.where(valid, flat_idx, 0)].max(ones)
     return grid_flat.reshape(cfg.grid_size, cfg.grid_size)
+
+
+def rasterize_filtered_ogm(scan_full: jax.Array, scan_static: jax.Array,
+                           cfg: OgmConfig, lidar_cfg: LidarConfig,
+                           agree_tol: float = 0.1) -> jax.Array:
+    """Three-value filtered OGM (paper-fidelity).
+
+    Matches ``crowd_sim/envs/utils/lidar_sensor.py:262-339`` in the
+    pure_rl_meta_guided branch (audit D4 / D8). Returns an int8 grid:
+
+    * ``-1`` — unknown (cell never touched by any ray).
+    * ``0``  — free (cell traversed by a ray before its endpoint).
+    * ``1``  — occupied: endpoint cell AND ``|scan_full - scan_static| <
+      agree_tol`` AND ``scan_static < max_range``. This is the paper's
+      "detected static obstacle" criterion — humans (rendered as legs in
+      ``scan_full`` but absent in ``scan_static``) cause disagreement so
+      they are FILTERED OUT of the occupied cells. Cells that humans
+      occlude (i.e. behind humans) stay -1 (unknown) because the static
+      scan still sees the wall but the human-scan stops earlier.
+
+    Args:
+        scan_full:   ``(n_rays,)`` distances with humans rendered as legs.
+        scan_static: ``(n_rays,)`` distances with polygons only.
+        cfg:  OgmConfig.
+        lidar_cfg: LidarConfig.
+        agree_tol: tolerance for the agreement check (paper: 0.1 m).
+
+    Returns:
+        ``(grid_size, grid_size)`` int8 grid with values in {-1, 0, +1}.
+    """
+    angles = make_angles(lidar_cfg)            # (n_rays,) local frame
+    N = cfg.grid_size
+    res = cfg.resolution
+    half = N * res / 2.0
+    # Cells along a ray up to (and excluding) the endpoint, sampled at
+    # ``resolution`` spacing. K_MAX = ceil(max_range / res) + headroom.
+    K_MAX = int(lidar_cfg.max_range / res) + 2
+
+    ks = jnp.arange(K_MAX, dtype=jnp.float32)
+    distances = ks * res                       # (K_MAX,)
+    cos_a = jnp.cos(angles)[:, None]           # (n_rays, 1)
+    sin_a = jnp.sin(angles)[:, None]
+    xs = distances[None, :] * cos_a            # (n_rays, K_MAX)
+    ys = distances[None, :] * sin_a
+    cx_path = ((xs + half) / res).astype(jnp.int32)
+    cy_path = ((ys + half) / res).astype(jnp.int32)
+
+    in_bounds_path = (cx_path >= 0) & (cx_path < N) & (cy_path >= 0) & (cy_path < N)
+    before_endpoint = distances[None, :] < scan_full[:, None]
+    free_valid = in_bounds_path & before_endpoint        # (n_rays, K_MAX)
+    free_flat_idx = cy_path * N + cx_path
+    safe_free_idx = jnp.where(free_valid, free_flat_idx, 0).reshape(-1)
+    free_val = jnp.where(free_valid, jnp.int8(0), jnp.int8(-1)).reshape(-1)
+
+    # Endpoint cell, marked occupied iff paper's agreement test passes.
+    ex = scan_full * jnp.cos(angles)
+    ey = scan_full * jnp.sin(angles)
+    cx_end = ((ex + half) / res).astype(jnp.int32)
+    cy_end = ((ey + half) / res).astype(jnp.int32)
+    in_bounds_end = (cx_end >= 0) & (cx_end < N) & (cy_end >= 0) & (cy_end < N)
+    agree = jnp.abs(scan_full - scan_static) < agree_tol
+    static_hit = scan_static < lidar_cfg.max_range
+    occ_valid = in_bounds_end & agree & static_hit
+    occ_flat_idx = cy_end * N + cx_end
+    safe_occ_idx = jnp.where(occ_valid, occ_flat_idx, 0)
+    occ_val = jnp.where(occ_valid, jnp.int8(1), jnp.int8(-1))
+
+    grid_flat = jnp.full(N * N, jnp.int8(-1), dtype=jnp.int8)
+    # FREE first (priority -1 < 0). Then OCC overrides (0 < 1).
+    grid_flat = grid_flat.at[safe_free_idx].max(free_val)
+    grid_flat = grid_flat.at[safe_occ_idx].max(occ_val)
+    return grid_flat.reshape(N, N)
 
 
 # Convenience batched variants ---------------------------------------------------

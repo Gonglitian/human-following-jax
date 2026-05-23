@@ -121,7 +121,11 @@ def _agent_half_plane(pos_i, vel_i, rad_i,
     rel_pos = pos_j - pos_i
     rel_vel = vel_i - vel_j  # RVO2 uses v_i - v_j inside w
     dist_sq = jnp.sum(rel_pos * rel_pos) + eps
-    combined_radius = rad_i + rad_j + cfg.safety_space
+    # D5 (paper-fidelity): paper's ``sim.addAgent`` inflates each agent's
+    # radius by ``+0.01 + safety_space`` (orca.py:88,91 in hf_pt). The
+    # combined_radius used in the half-plane formula is therefore
+    #   (r_i + 0.01 + s) + (r_j + 0.01 + s) = r_i + r_j + 2*(0.01 + s).
+    combined_radius = rad_i + rad_j + 2.0 * (cfg.safety_space + 0.01)
     combined_radius_sq = combined_radius * combined_radius
 
     colliding = dist_sq <= combined_radius_sq
@@ -234,7 +238,10 @@ def _obstacle_half_plane(pos_i, vel_i, rad_i,
     inv_tho = 1.0 / cfg.time_horizon_obst
     inv_ts = 1.0 / cfg.time_step
     eps = cfg.eps
-    radius = rad_i + cfg.safety_space
+    # D5: paper's ``sim.addAgent`` uses inflated agent radius for obstacle
+    # constraints as well (the RVO2 simulator stores one radius per agent
+    # and reuses it for obstacle ORCA computations).
+    radius = rad_i + cfg.safety_space + 0.01
 
     # Closest point on segment
     seg = seg_b - seg_a
@@ -414,7 +421,7 @@ def _test_head_on():
     # advance one step, see separation
     new_pos = jax.device_get(positions) + new_v * cfg.time_step
     sep = float(jnp.linalg.norm(new_pos[0] - new_pos[1]))
-    combined_r = float(2 * radii[0] + cfg.safety_space)
+    combined_r = float(2 * radii[0] + 2 * (cfg.safety_space + 0.01))
     lateral_deflection = float(abs(new_v[0, 1]) + abs(new_v[1, 1]))
     speed_ok = (jnp.linalg.norm(new_v, axis=-1) <= cfg.max_speed + 1e-3).all()
     ok = sep > combined_r and lateral_deflection > 0.05 and bool(speed_ok)
@@ -442,7 +449,7 @@ def _test_wall_slide():
     new_v = apply_orca(positions, velocities, pref_vels, radii, valid, obs, cfg)
     new_v = jax.device_get(new_v)[0]
     # ORCA bound: v_y >= -(0.6 - 0.3) / 1.0  =  -0.3
-    bound = -(0.6 - (0.2 + cfg.safety_space)) / cfg.time_horizon_obst
+    bound = -(0.6 - (0.2 + cfg.safety_space + 0.01)) / cfg.time_horizon_obst
     normal_ok = new_v[1] >= bound - 1e-3
     # was driving into the wall — should now be at the boundary, i.e. ≈ -0.3
     constrained = new_v[1] > -1.0 + 1e-3

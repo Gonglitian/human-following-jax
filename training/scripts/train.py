@@ -57,7 +57,7 @@ def main():
     ap.add_argument('--clip-param', type=float, default=0.02)
     ap.add_argument('--gamma', type=float, default=0.99)
     ap.add_argument('--gae-lambda', type=float, default=0.95)
-    ap.add_argument('--n-rays', type=int, default=720, help='LiDAR rays (1080 for full A1, 720 for fast training)')
+    ap.add_argument('--n-rays', type=int, default=360, help='LiDAR rays (paper: lidar.n_angles = 360)')
     ap.add_argument('--max-human-num', type=int, default=45)
     # Default human_num follows the stage:
     #   stage=1: 40 (paper sim.human_num=40, baseline branch)
