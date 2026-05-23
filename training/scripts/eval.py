@@ -226,7 +226,7 @@ def main():
         # desired follow distance for pref_index=i. If the policy actually
         # uses the preference signal, mean_target_dist[i] should track
         # PREFERENCE_DISTANCES[i]; if it doesn't, all rows collapse together.
-        from env.crowd_follow_env import PREFERENCE_DISTANCES as _PREFD
+        from env.crowd_follow_env import GUIDING_PREFERENCE_DISTANCES as _PREFD
         pref_dists = np.array(_PREFD)
         print('\n=== Per-preference breakdown (separation ⇒ policy uses pref signal) ===')
         print(f'  {"pref":>5} {"desired_d":>10} {"mean_td":>10} {"|td-d|":>10} '
