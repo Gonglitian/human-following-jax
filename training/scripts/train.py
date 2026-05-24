@@ -223,25 +223,26 @@ def main():
         new_state, obs, rew, done, info = env_step_v(state, keys, actions)
         return new_state, obs, rew, done, info
 
-    # ---- Optionally load + stack 5 guiding policies for stage-2 distillation ----
-    stacked_guiding_params = None
+    # ---- Optionally load a SINGLE guiding policy for stage-2 distillation ----
+    # V12 audit fix H3/H4: paper uses ONE distance-conditioned guiding net,
+    # not 5 separate frozen-pref nets. ``guiding_policies_dir`` must contain
+    # ``guiding.pkl``. Back-compat: if ``0.pkl`` is the only file, fall back
+    # to it for legacy v11 dirs.
+    guiding_params = None
     if args.guiding_policies_dir and args.kl_weight > 0.0:
-        gp_list = []
-        for idx in range(5):
-            gp_path = Path(args.guiding_policies_dir) / f'{idx}.pkl'
-            if not gp_path.exists():
-                raise SystemExit(
-                    f'Guiding policy missing: {gp_path}. Need all of '
-                    f'{{0,1,2,3,4}}.pkl in {args.guiding_policies_dir}.'
-                )
-            with open(gp_path, 'rb') as f:
-                gp_list.append(pickle.load(f))
-            print(f'[train] loaded guiding policy idx={idx} from {gp_path}')
-        # Stack the 5 pytrees along a new leading axis (each leaf gains a 5).
-        stacked_guiding_params = jax.tree_util.tree_map(
-            lambda *xs: jnp.stack(xs, axis=0), *gp_list,
-        )
-        wandb.config.update({'stage': 2, 'guiding_policies': 5}, allow_val_change=True)
+        gp_dir = Path(args.guiding_policies_dir)
+        gp_path = gp_dir / 'guiding.pkl'
+        if not gp_path.exists():
+            gp_path = gp_dir / '0.pkl'   # legacy fallback
+        if not gp_path.exists():
+            raise SystemExit(
+                f'Guiding policy missing in {gp_dir}; expected guiding.pkl '
+                f'(v12) or legacy 0.pkl.')
+        with open(gp_path, 'rb') as f:
+            guiding_params = pickle.load(f)
+        print(f'[train] loaded single guiding policy from {gp_path}')
+        wandb.config.update({'stage': 2, 'guiding_policies': 1},
+                            allow_val_change=True)
         print(f'[train] stage-2 distillation: kl_weight={args.kl_weight}')
     else:
         wandb.config.update({'stage': 1 if args.fixed_preference >= 0 else 0,
@@ -252,7 +253,7 @@ def main():
     axis_name = 'devices' if use_pmap else None
     train_fn, optimizer = make_train(
         env_reset_v, env_step_for_ppo, apply_fn, ppo_cfg, axis_name=axis_name,
-        stacked_guiding_params=stacked_guiding_params, kl_weight=args.kl_weight,
+        guiding_params=guiding_params, kl_weight=args.kl_weight,
     )
     if use_pmap:
         # static_broadcasted_argnums=(5,): n_updates is the 6th positional

@@ -301,7 +301,7 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
 
 def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
                axis_name: Optional[str] = None,
-               stacked_guiding_params=None, kl_weight: float = 0.0):
+               guiding_params=None, kl_weight: float = 0.0):
     """Build the full jitted train function.
 
     ``env_reset(keys)`` and ``env_step(state, keys, actions)`` should already
@@ -323,33 +323,18 @@ def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
         optax.adam(cfg.lr, eps=1e-5),
     )
 
-    # Stage-2 distillation: build a closure that, given current params + obs,
-    # computes KL(meta || guiding[pref_per_sample]) averaged over the
-    # minibatch. The 5 guiding policies are closure-captured as a stacked
-    # pytree (each leaf has a leading axis of size 5) and vmapped on every
-    # call. None when stacked_guiding_params is not provided, in which case
-    # the PPO loss is unchanged.
-    if stacked_guiding_params is not None and kl_weight > 0.0:
+    # V12 audit fix H3/H4: paper distillation uses ONE guiding network
+    # trained baseline-style with continuous preference_distance. The
+    # meta policy's obs already carries the matching ``following_preference``
+    # (derived from preference_distance in build_obs), so we just forward
+    # the guiding ONCE per minibatch with the SAME obs. log_std is fixed
+    # at 0 for both networks (H6 / paper constant_std=True), so the KL
+    # collapses to ||μ_m - μ_g||² / 2 — pure mean matching.
+    if guiding_params is not None and kl_weight > 0.0:
         def _kl_loss_fn(params, obs):
-            # 1) Meta forward (current params under value_and_grad).
             _, mu_m, log_std_m = apply_fn(params, obs)
-            # 2) Forward each of the 5 guiding policies (vmapped over the
-            #    stacked leading axis). out shapes: all_mu (5, B, A),
-            #    all_log_std (5, A) — log_std is per-policy (shared over batch).
-            def _one_guiding(gp):
-                _, mu, ls = apply_fn(gp, obs)
-                return mu, ls
-            all_mu, all_log_std = jax.vmap(_one_guiding)(stacked_guiding_params)
-            # 3) Gather the guiding distribution matching each sample's pref.
-            #    obs['following_preference'] is centred at 0 (range -2..+2);
-            #    shift by +2 to get idx 0..4 into the stacked axis.
-            pref_idx = (obs['following_preference']
-                        .reshape(-1)
-                        .astype(jnp.int32) + 2)
-            B = pref_idx.shape[0]
-            mu_g = all_mu[pref_idx, jnp.arange(B)]        # (B, A)
-            log_std_g = all_log_std[pref_idx]              # (B, A)
-            # 4) Mean KL across the minibatch.
+            _, mu_g, log_std_g = apply_fn(guiding_params, obs)
+            # gaussian_kl handles arbitrary log_std broadcast correctly.
             return gaussian_kl(mu_m, log_std_m, mu_g, log_std_g).mean()
     else:
         _kl_loss_fn = None

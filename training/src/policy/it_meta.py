@@ -208,10 +208,15 @@ class ITMetaPolicy(nn.Module):
         critic_h = nn.tanh(nn.Dense(self.output_size, kernel_init=_ortho2, bias_init=_zeros)(h))
         critic_h = nn.tanh(nn.Dense(self.output_size, kernel_init=_ortho2, bias_init=_zeros)(critic_h))
 
-        # 7) Value (gain=1.0) + action mean (gain=0.01, PPO small-final-layer trick) + log_std
+        # 7) Value (gain=1.0) + action mean (gain=0.01, PPO small-final-layer trick) + log_std.
+        # Paper sets config.policy.constant_std=True (network_utils.py:31-44) — the
+        # ``AddBias._bias`` is a plain tensor, not nn.Parameter, so log_std stays
+        # frozen at 0 (std=1). Matching this is critical because the KL
+        # distillation in stage 2 is then ||μ_meta - μ_g||² / 2 — pure
+        # mean-matching with no variance mismatch driving the gradient.
         value = nn.Dense(1, kernel_init=_ortho1, bias_init=_zeros)(critic_h)
         action_mean = nn.Dense(self.action_dim, kernel_init=_ortho_small, bias_init=_zeros)(actor_h)
-        action_log_std = self.param('action_log_std', _zeros, (self.action_dim,))
+        action_log_std = jnp.zeros((self.action_dim,))  # FIXED, not a param
         return value, action_mean, action_log_std
 
 

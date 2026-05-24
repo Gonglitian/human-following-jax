@@ -636,8 +636,17 @@ def build_obs(state: EnvState, cfg: EnvConfig,
 
     local_ogm = state.ogm_history
 
-    pref = state.pref_index.astype(jnp.float32) - 2.0
-    following_pref = pref[None, None]
+    # Compute following_preference as a CONTINUOUS float derived from
+    # preference_distance (V12 audit fix H3/H4): paper baseline branch
+    # trains the guiding with a continuous preference_distance ∈ U(1.5,
+    # 3.0); paper meta consumes a discrete {-2..+2}. Linear remap
+    #   (preference_distance - 2.25) / 0.375
+    # gives the same {-2,-1,0,1,2} at the five quantized stage-2 values
+    # AND a continuous float in [-2, 2] for stage-1 baseline training.
+    # This lets the SAME policy network teach the meta in stage 2 — paper's
+    # actual setup, not the 5-frozen-pref-nets we used in v6..v11.
+    pref = (state.preference_distance - 2.25) / 0.375
+    following_pref = jnp.asarray(pref, dtype=jnp.float32)[None, None]
 
     return {
         'robot_node': robot_node,
