@@ -177,11 +177,11 @@ class EnvState(NamedTuple):
     # — matches utils/agent.py::sample_random_attributes().
     human_radius_arr: jax.Array  # (M,)  float — per-human radius
     human_v_pref_arr: jax.Array  # (M,)  float — per-human preferred speed
-    # ORCA neighbor_dist sampled per-episode ~ U(5, 10) — matches the original
-    # `randomize_attributes=True` (utils/agent.py:21-22) which overrides the
-    # config's 3.0. Lower values make humans plan against fewer neighbors →
-    # tighter packing / late avoidance / more collisions (HCR driver).
-    orca_neighbor_dist: jax.Array  # scalar float
+    # ORCA neighbor_dist: FIXED 3.0, matching the original config.orca.neighbor_dist=3
+    # (config.py:145). It is NOT part of randomize_attributes (which only covers
+    # radius / v_pref / policy), so the previous U(5,10) sampling was a deviation
+    # — corrected 2026-06-17.
+    orca_neighbor_dist: jax.Array  # scalar float (= 3.0)
     # Static obstacles (rotated-box / L-shape polygons matching paper distribution)
     polygons: jax.Array          # (max_polys, V_MAX, 2)
     n_verts: jax.Array           # (max_polys,) int32
@@ -397,8 +397,10 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
     # downstream PRNG stream are unchanged.)
     human_radius_arr = jnp.full((cfg.max_human_num,), cfg.human_radius)  # 0.2
     human_v_pref_arr = jnp.full((cfg.max_human_num,), 1.0)               # humans.v_pref=1.0
-    # ORCA neighbor_dist ~ U(5, 10) per episode (matches randomize_attributes).
-    orca_neighbor_dist = jax.random.uniform(k_nd, (), minval=5.0, maxval=10.0)
+    # FIX 2026-06-17: the original config FIXES orca.neighbor_dist=3
+    # (config.py:145); it is NOT part of randomize_attributes. Align to that
+    # fixed value instead of the previous U(5,10) sampling. (k_nd now unused.)
+    orca_neighbor_dist = jnp.asarray(3.0, dtype=jnp.float32)
 
     # ---- Random initial robot yaw + global rotation (audit C3) ----
     robot_yaw0 = jax.random.uniform(k_yaw, (), minval=0.0, maxval=2 * jnp.pi)
