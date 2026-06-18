@@ -327,7 +327,7 @@ def _spawn_agents(key: jax.Array, polygons: jax.Array, n_verts: jax.Array,
     # unavoidable HumanCollision at step 0 (a real HCR floor). Push any human
     # within (r_robot + r_human + discomfort) radially out to that distance.
     r_robot = collision_radius('robot', cfg)
-    min_sep = r_robot + 0.4 + cfg.discomfort_dist_human   # 0.4 = max human radius
+    min_sep = r_robot + cfg.human_radius + cfg.discomfort_dist_human  # human radius (fixed 0.2, original random_radii=False)
     to_h = h_xys - robot_xy[None, :]                      # (M, 2)
     d = jnp.linalg.norm(to_h, axis=-1)                    # (M,)
     push = jnp.maximum(min_sep - d, 0.0)                  # (M,)
@@ -345,7 +345,8 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
       * C2: stage-conditional target spawn distance
             (stage-1: preference_distance; stage-2: fixed 2.0 m).
       * C3: random robot yaw0 ∈ U(0, 2π) + rigid global rotation.
-      * D6/D7: per-human radius ~ U(0.3, 0.4), v_pref ~ U(0.7, 1.4).
+      * D6/D7: per-human radius FIXED 0.2, v_pref FIXED 1.0 (original code
+        random_radii=False / random_v_pref=False; #4b 2026-06-17).
       * D11: 3-region free-space sampling (region_aabbs in state).
       * D8: OGM uses STATIC-only scan (no humans).
     """
@@ -386,11 +387,16 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
     )
     valid = jnp.arange(cfg.max_human_num) < cfg.human_num
 
-    # ---- Per-human attribute randomization (audit D6/D7) ----
-    human_radius_arr = jax.random.uniform(
-        k_hradius, (cfg.max_human_num,), minval=0.3, maxval=0.4)
-    human_v_pref_arr = jax.random.uniform(
-        k_hvpref, (cfg.max_human_num,), minval=0.7, maxval=1.4)
+    # ---- Per-human attributes ----
+    # FIX 2026-06-17 (#4b, align to ORIGINAL CODE): the baseline config has
+    # humans.random_radii=False and humans.random_v_pref=False, so every human
+    # has a FIXED radius (config.humans.radius=0.2) and a FIXED preferred speed
+    # (config.humans.v_pref=1.0). Previously these were sampled U(0.3,0.4) /
+    # U(0.7,1.4) to match the PAPER's stated ranges; user chose code-fidelity.
+    # (k_hradius / k_hvpref keys are now unused but kept so the split layout and
+    # downstream PRNG stream are unchanged.)
+    human_radius_arr = jnp.full((cfg.max_human_num,), cfg.human_radius)  # 0.2
+    human_v_pref_arr = jnp.full((cfg.max_human_num,), 1.0)               # humans.v_pref=1.0
     # ORCA neighbor_dist ~ U(5, 10) per episode (matches randomize_attributes).
     orca_neighbor_dist = jax.random.uniform(k_nd, (), minval=5.0, maxval=10.0)
 
