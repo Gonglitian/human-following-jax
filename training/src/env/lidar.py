@@ -68,7 +68,15 @@ def simulate_scan(robot_xy: jax.Array, robot_yaw: jax.Array,
         ``(n_rays,)`` distances, clipped to ``cfg.max_range``.
     """
     angles_local = make_angles(cfg)
-    angles_world = angles_local + robot_yaw
+    # FIX 2026-06-17 (OGM frame): cast at FIXED WORLD angles (NO +robot_yaw),
+    # matching the PyTorch baseline (lidar_sensor.py:73 "fixed world coordinate
+    # system - like real ROS"). rasterize_ogm / rasterize_filtered_ogm use the
+    # same make_angles(), so the OGM is world-axis-aligned + robot-CENTERED
+    # (not egocentric). Previously this added robot_yaw while rasterization used
+    # local angles → the OGM rotated by -yaw with the robot's heading, an
+    # egocentric frame inconsistent with both the scan and the original/real
+    # robot. robot_yaw is retained in the signature for API stability.
+    angles_world = angles_local
 
     # Polygon ray-cast (replaces the old AABB ray-cast)
     d_poly = ray_cast_polygons(robot_xy, angles_world,

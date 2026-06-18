@@ -84,11 +84,14 @@ def main():
     ap.add_argument('--fixed-preference', type=int, default=-1,
                     help='If 0..4, pin every env to this preference index '
                          '(stage-1 guiding-policy training). -1 = random (default).')
-    ap.add_argument('--potential-reward-weight', type=float, default=1.0,
+    ap.add_argument('--potential-reward-weight', type=float, default=None,
                     help='Coefficient on Ng-style potential-based shaping. '
-                         'Paper baseline (pure_rl_baseline) uses 1.0 in '
-                         'reward = 1.0 * (potential_cur - prev_potential). '
-                         'Set to 0 for stage 2 meta-distillation only.')
+                         'Default is STAGE-AWARE: 1.0 for stage-1 guiding '
+                         '(reward = 1.0 * (potential_cur - prev_potential)), '
+                         '0.0 for stage-2 meta-distillation (original '
+                         'pure_rl_meta_guided has shaping OFF, preference is '
+                         'learned via KL distillation only). Pass a value to '
+                         'override the stage-aware default.')
     ap.add_argument('--dense-distance-weight', type=float, default=0.0,
                     help='V14.2: additive absolute-distance penalty '
                          '-w·|target_dist - preference|. 0 disables. '
@@ -140,12 +143,24 @@ def main():
           f'(local={local_num_envs}/device)')
 
     # ---- Configs ----
-    # B3 audit fix: paper pure_rl_meta_guided branch keeps sim.human_num=40
-    # in stage 2 (config.py:60). We previously overrode to 30 — removed.
+    # FIX 2026-06-17 (#5): stage-aware human_num to match the original.
+    #   stage-1 guiding: 40 (paper sim.human_num=40, config.py:60)
+    #   stage-2 meta:    30 (original train.py:107 overrides sim.human_num=30)
+    # A prior "audit fix" reverted stage-2 to 40 by trusting config.py's default
+    # over the train.py runtime override; the original meta policy was actually
+    # TRAINED with 30, so we restore 30. Explicit --human-num still wins.
     if args.human_num is None:
-        human_num = 40
+        human_num = 40 if args.stage == 1 else 30
     else:
         human_num = args.human_num
+    # FIX 2026-06-17 (#2): stage-aware potential-shaping weight. The original
+    # pure_rl_meta_guided branch has shaping OFF (reward starts from 0; the
+    # preference is learned purely via KL distillation). So stage-2 defaults to
+    # 0.0; stage-1 guiding keeps 1.0 for its per-step distance gradient.
+    if args.potential_reward_weight is None:
+        potential_reward_weight = 1.0 if args.stage == 1 else 0.0
+    else:
+        potential_reward_weight = args.potential_reward_weight
     env_cfg = EnvConfig(
         stage=args.stage,
         max_human_num=args.max_human_num,
@@ -153,7 +168,7 @@ def main():
         n_boxes=args.n_boxes,
         max_steps=args.max_steps,
         fixed_pref_index=args.fixed_preference,
-        potential_reward_weight=args.potential_reward_weight,
+        potential_reward_weight=potential_reward_weight,
         dense_distance_reward_weight=args.dense_distance_weight,
         collision_penalty=args.collision_penalty,
     )

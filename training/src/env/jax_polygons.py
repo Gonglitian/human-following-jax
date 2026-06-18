@@ -74,11 +74,16 @@ V_MAX = 8  # max vertices per polygon (covers rotated boxes + L/U shapes)
 class SpawnConfig(NamedTuple):
     """Mirrors the parameters in ``crowd_sim_following.py:generate_obstacles``.
 
-    Defaults match ``/tmp/hf_baseline/crowd_sim/envs/crowd_sim_following.py``
-    L143-L279 verbatim (arena_size=10, wall_thickness=0.3, 10 walls + 10
-    rotated boxes split 4/4/2 across main/upper/lower regions).
+    Defaults match ``crowd_sim_following.py`` generate_obstacles
+    (arena_size=18, wall_thickness=0.3, 10 walls + 10 rotated boxes split
+    4/4/2 across main/upper/lower regions).
+
+    NOTE 2026-06-17 (arena drift fix): arena_size was 10.0, copied from a
+    STALE ``# 10`` comment in the baseline. The PyTorch runtime actually uses
+    sim.arena_size=18; arena=10 collapsed the wall corridors (zero-width walls)
+    and shrank the whole maze. See training/docs/ENV_ALIGNMENT_AUDIT.md.
     """
-    arena_size: float = 10.0
+    arena_size: float = 18.0  # was 10.0 (stale); paper/PyTorch runtime = 18
     wall_thickness: float = 0.3
     n_main: int = 4
     n_upper: int = 4

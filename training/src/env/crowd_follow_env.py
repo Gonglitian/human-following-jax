@@ -119,9 +119,10 @@ GUIDING_PREFERENCE_DISTANCES = jnp.array([1.5, 1.875, 2.25, 2.625, 3.0])
 
 # Static polygon-layout config. Same SpawnConfig() instance for all envs —
 # vmap broadcasts it as a Python (static) arg through ``spawn_polygons``.
-# arena_size=10 here matches the paper's generator (the env's arena_size=18
-# is a half-width margin for the LiDAR / ORCA neighbour reach, not the
-# polygon spawn region).
+# FIX 2026-06-17 (arena drift): spawn arena_size is now 18 (SpawnConfig default),
+# matching the paper / PyTorch runtime (sim.arena_size=18). The previous default
+# (10) came from a stale "# 10" comment in the baseline and collapsed the maze.
+# EnvConfig.arena_size=18 is also the LiDAR / ORCA neighbour-reach half-width.
 _POLY_SPAWN_CFG = SpawnConfig()
 # Total padded segment count: each polygon contributes V_MAX edges. Padded
 # edges + invalid slots are made degenerate-and-far so ORCA's distance gate
@@ -831,6 +832,16 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     min_h_center = jnp.min(jnp.where(state.human_valid, h_norm, jnp.inf), initial=jnp.inf)
     human_collision = min_h_edge < 0.0
 
+    # FIX 2026-06-17 (#3): the followed target is a human too (in the original
+    # it is humans[0], inside the humans list), so a robot-into-target contact
+    # must terminate-and-penalise, and over-close approach must incur discomfort.
+    r_target = collision_radius('target', cfg)
+    target_edge = target_dist - (r_robot + r_target)
+    target_collision = target_edge < 0.0
+    # discomfort now sees the target as well (collision flag above stays
+    # human-only; target contributes its own `target_collision`).
+    min_edge_incl_target = jnp.minimum(min_h_edge, target_edge)
+
     target_lost = target_dist > cfg.follow_distance_max
 
     min_obs_sd = _min_polygon_clearance(
@@ -840,7 +851,7 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     box_collision = obstacle_dmin < 0.0
     min_box = jnp.maximum(min_obs_sd, 0.0)
 
-    collision = human_collision | box_collision | target_lost
+    collision = human_collision | box_collision | target_lost | target_collision
     # Paper: ``self.global_time >= self.time_limit - 1`` evaluated PRE-increment.
     # ``state.step_count`` is the count BEFORE this step (i.e. paper's
     # pre-increment step idx), so the matching test is ``>= max_steps - 1``.
@@ -851,8 +862,8 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
                                 jnp.where(success, cfg.success_reward, 0.0))
 
     reward_discomfort_h = jnp.where(
-        min_h_edge < cfg.discomfort_dist_human,
-        (min_h_edge - cfg.discomfort_dist_human) * cfg.discomfort_penalty_factor * cfg.time_step,
+        min_edge_incl_target < cfg.discomfort_dist_human,
+        (min_edge_incl_target - cfg.discomfort_dist_human) * cfg.discomfort_penalty_factor * cfg.time_step,
         0.0,
     )
 
@@ -862,18 +873,30 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
         0.0,
     )
 
-    # Future-trajectory collision: paper uses ``self.human_future_traj`` which
-    # was generated from PRE-step humans via constant-velocity extrapolation.
-    # Audit C7: no in-range gate; mask only by human_valid.
+    # Future-trajectory collision: const-velocity extrapolation of PRE-step
+    # agents. FIX 2026-06-17:
+    #   (#3) include the target as an extra agent (original: it is humans[0]);
+    #   (#4) apply the sensor-range visibility gate the original uses — it
+    #        zeroes out the future of humans beyond sensor_range
+    #        (crowd_sim_following.py:622-624) so they never trigger a future
+    #        penalty. Here: only agents whose CURRENT center distance is within
+    #        the LiDAR/sensor range contribute.
     ks = (jnp.arange(cfg.predict_steps) + 1).astype(jnp.float32) * cfg.time_step  # (K,)
-    pred_h = state.human_xy[:, None, :] + state.human_vel[:, None, :] * ks[None, :, None]
-    rel_future = pred_h - state.robot_xy[None, None, :]
-    pred_dists = jnp.linalg.norm(rel_future, axis=-1)                            # (M, K)
-    pred_collision = pred_dists < r_rh_per_h[:, None]
+    all_xy = jnp.concatenate([state.target_xy[None, :], state.human_xy], axis=0)   # (M+1, 2)
+    all_vel = jnp.concatenate([state.target_vel[None, :], state.human_vel], axis=0)
+    all_valid = jnp.concatenate([jnp.array([True]), state.human_valid])            # (M+1,)
+    all_r = jnp.concatenate(
+        [jnp.array([r_target], dtype=state.human_radius_arr.dtype),
+         state.human_radius_arr])                                                  # (M+1,)
+    all_cur_dist = jnp.linalg.norm(all_xy - state.robot_xy[None, :], axis=-1)      # (M+1,)
+    all_in_range = all_cur_dist < lidar_cfg.max_range                             # (#4) gate
+    pred = all_xy[:, None, :] + all_vel[:, None, :] * ks[None, :, None]            # (M+1, K, 2)
+    pred_dists = jnp.linalg.norm(pred - state.robot_xy[None, None, :], axis=-1)    # (M+1, K)
+    pred_collision = pred_dists < (r_robot + all_r)[:, None]
     coeffs = 2.0 ** (jnp.arange(cfg.predict_steps).astype(jnp.float32) + 2.0)
     pen_per_step = cfg.collision_penalty / coeffs
     masked = jnp.where(
-        pred_collision & state.human_valid[:, None],
+        pred_collision & all_valid[:, None] & all_in_range[:, None],
         pen_per_step[None, :], 0.0,
     )
     reward_future = jnp.min(masked, initial=0.0)
