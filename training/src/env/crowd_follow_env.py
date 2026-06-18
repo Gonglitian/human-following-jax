@@ -59,7 +59,9 @@ class EnvConfig(NamedTuple):
     human_num: int = 40           # paper sim.human_num=40
     predict_steps: int = 5
     time_step: float = 0.25
-    max_steps: int = 200          # 200 * 0.25s = 50s episode (matches paper time_limit)
+    max_steps: int = 197          # paper triggers success at global_time >= time_limit-1
+                                  # = 49s, i.e. step_count >= 196 → episode length 197.
+                                  # (paper time_limit=50, time_step=0.25)
     robot_radius: float = 0.3
     human_radius: float = 0.2     # NEW: matches paper config.humans.radius
     robot_v_pref: float = 1.2
@@ -97,6 +99,14 @@ class EnvConfig(NamedTuple):
     # Stage-1: Ng et al. 1999 potential-based shaping w * (Φ(s') - Φ(s)),
     # Φ(s) = -|target_dist - preference_distance|. Stage-2: 0.
     potential_reward_weight: float = 0.0
+    # V14.2: additive dense penalty `-w · |target_dist - preference_distance|`
+    # per step. Augments the differential potential shaping with a stable
+    # absolute signal — useful because Δ-potential is 0 when the robot is
+    # static at any distance, leaving "stay anywhere safe" as a local
+    # optimum. 0 disables (legacy). 0.1 ≈ -0.4 reward/step at worst-case
+    # |Δd| = 4 m; compare collision_penalty=-20 (one-shot), discomfort
+    # ~-0.2/step → dense distance dominant but not overwhelming.
+    dense_distance_reward_weight: float = 0.0
 
 
 # Legacy fabricated quantization (kept for back-compat tests).
@@ -166,6 +176,11 @@ class EnvState(NamedTuple):
     # — matches utils/agent.py::sample_random_attributes().
     human_radius_arr: jax.Array  # (M,)  float — per-human radius
     human_v_pref_arr: jax.Array  # (M,)  float — per-human preferred speed
+    # ORCA neighbor_dist sampled per-episode ~ U(5, 10) — matches the original
+    # `randomize_attributes=True` (utils/agent.py:21-22) which overrides the
+    # config's 3.0. Lower values make humans plan against fewer neighbors →
+    # tighter packing / late avoidance / more collisions (HCR driver).
+    orca_neighbor_dist: jax.Array  # scalar float
     # Static obstacles (rotated-box / L-shape polygons matching paper distribution)
     polygons: jax.Array          # (max_polys, V_MAX, 2)
     n_verts: jax.Array           # (max_polys,) int32
@@ -304,6 +319,18 @@ def _spawn_agents(key: jax.Array, polygons: jax.Array, n_verts: jax.Array,
     h_goals = jax.vmap(lambda k: _sample_free(
         k, polygons, n_verts, valid_polygons, region_aabbs, cfg))(
         keys[3 + M:3 + 2 * M])
+
+    # Spawn min-distance vs the robot (matches original rejection sampling's
+    # inter-agent spacing, crowd_sim_following.py:486-512). _sample_free only
+    # avoids OBSTACLES, so a human can spawn on top of the robot → instant,
+    # unavoidable HumanCollision at step 0 (a real HCR floor). Push any human
+    # within (r_robot + r_human + discomfort) radially out to that distance.
+    r_robot = collision_radius('robot', cfg)
+    min_sep = r_robot + 0.4 + cfg.discomfort_dist_human   # 0.4 = max human radius
+    to_h = h_xys - robot_xy[None, :]                      # (M, 2)
+    d = jnp.linalg.norm(to_h, axis=-1)                    # (M,)
+    push = jnp.maximum(min_sep - d, 0.0)                  # (M,)
+    h_xys = h_xys + (to_h / (d[:, None] + 1e-6)) * push[:, None]
     return robot_xy, target_xy, target_goal, h_xys, h_goals
 
 
@@ -322,7 +349,7 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
       * D8: OGM uses STATIC-only scan (no humans).
     """
     (key, k_poly, k_pref, k_pref_d, k_agent, k_yaw, k_rot,
-     k_hradius, k_hvpref, k_state) = jax.random.split(key, 10)
+     k_hradius, k_hvpref, k_nd, k_state) = jax.random.split(key, 11)
 
     polygons, n_verts, valid_polygons, region_aabbs = spawn_polygons(
         k_poly, _POLY_SPAWN_CFG)
@@ -363,6 +390,8 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
         k_hradius, (cfg.max_human_num,), minval=0.3, maxval=0.4)
     human_v_pref_arr = jax.random.uniform(
         k_hvpref, (cfg.max_human_num,), minval=0.7, maxval=1.4)
+    # ORCA neighbor_dist ~ U(5, 10) per episode (matches randomize_attributes).
+    orca_neighbor_dist = jax.random.uniform(k_nd, (), minval=5.0, maxval=10.0)
 
     # ---- Random initial robot yaw + global rotation (audit C3) ----
     robot_yaw0 = jax.random.uniform(k_yaw, (), minval=0.0, maxval=2 * jnp.pi)
@@ -392,6 +421,11 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
         h_xys, h_zero_vel, h_goals, valid,
         lidar_cfg, ogm_cfg,
     )
+    # B1 audit fix: paper crowd_sim_following.py:709 collapses the
+    # three-valued filtered OGM {-1=unknown, 0=free, 100=occupied} to
+    # {0, 1} before feeding it to the policy. Our raw filtered OGM is
+    # {-1, 0, +1}; map +1→1, else→0 to match paper.
+    ogm0 = jnp.where(ogm0 == 1, jnp.int8(1), jnp.int8(0))
     ogm_hist = jnp.stack([ogm0] * ogm_cfg.history_len, axis=0)
 
     initial_target_dist = jnp.linalg.norm(target_xy - robot_xy)
@@ -414,6 +448,7 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
         human_valid=valid,
         human_radius_arr=human_radius_arr,
         human_v_pref_arr=human_v_pref_arr,
+        orca_neighbor_dist=orca_neighbor_dist,
         polygons=polygons,
         n_verts=n_verts,
         valid_polygons=valid_polygons,
@@ -613,7 +648,10 @@ def build_obs(state: EnvState, cfg: EnvConfig,
     spatial_edges_unsorted = rel.reshape(cfg.max_human_num, -1).astype(jnp.float32)
 
     cur_dist = jnp.linalg.norm(state.human_xy - state.robot_xy, axis=-1)
-    in_range = cur_dist < lidar_cfg.max_range
+    # O3: visibility gated on EDGE distance (center − r_robot − r_human), matching
+    # the original detect_visible (edge ≤ sensor_range), not centre distance.
+    edge_dist = cur_dist - collision_radius('robot', cfg) - state.human_radius_arr
+    in_range = edge_dist < lidar_cfg.max_range
     visible = state.human_valid & in_range
     sort_key = jnp.where(visible, cur_dist, jnp.inf)
     order = jnp.argsort(sort_key)
@@ -660,17 +698,9 @@ def build_obs(state: EnvState, cfg: EnvConfig,
 
 
 # ----- ORCA driver -----------------------------------------------------------
-def _orca_config_from_env(cfg: EnvConfig, human_cfg: HumanConfig) -> OrcaConfig:
-    """Build an :class:`OrcaConfig` from the env + human dynamics configs.
-
-    We keep almost all defaults from ``OrcaConfig`` (which already match the
-    paper's RVO2 parameters); just align ``time_step`` and ``max_speed`` with
-    the env's own values so the human group integrates at the correct rate.
-    """
-    return OrcaConfig(
-        time_step=cfg.time_step,
-        max_speed=human_cfg.desired_speed,
-    )
+# B4 audit fix: deleted `_orca_config_from_env` — was dead code with wrong
+# max_speed (1.0 vs the 1.4 used by _step_humans_orca). The actual ORCA
+# config used in _step_humans_orca is built inline (matches paper RVO2).
 
 
 def _goal_pref_velocity(pos: jax.Array, goal: jax.Array, v_max: float) -> jax.Array:
@@ -686,7 +716,7 @@ def _goal_pref_velocity(pos: jax.Array, goal: jax.Array, v_max: float) -> jax.Ar
 
 def _step_humans_orca(target_xy, target_vel, target_goal,
                      human_xy, human_vel, human_goal, human_valid,
-                     human_radius_arr, human_v_pref_arr,
+                     human_radius_arr, human_v_pref_arr, neighbor_dist,
                      obstacle_segments, cfg: EnvConfig, human_cfg: HumanConfig):
     """Run one ORCA step for the target + all other humans.
 
@@ -709,6 +739,7 @@ def _step_humans_orca(target_xy, target_vel, target_goal,
     orca_cfg = OrcaConfig(
         time_step=cfg.time_step,
         max_speed=1.4,
+        neighbor_dist=neighbor_dist,
     )
     M = cfg.max_human_num
 
@@ -850,9 +881,13 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     # Potential-based shaping (Ng et al. 1999) evaluated at PRE-step state.
     potential_cur = -jnp.abs(target_dist - desired_dist)
     reward_potential = cfg.potential_reward_weight * (potential_cur - state.prev_potential)
+    # V14.2: stable absolute distance penalty (-w · |d - pref|) — gives a
+    # dense pref-following signal even when robot is static at a wrong
+    # distance. Differential potential alone is zero in that case.
+    reward_distance = -cfg.dense_distance_reward_weight * jnp.abs(target_dist - desired_dist)
 
     reward = (reward_terminal + reward_discomfort_h + reward_discomfort_o
-              + reward_future + reward_potential)
+              + reward_future + reward_potential + reward_distance)
     done = collision | timeout
 
     # ==========================================================================
@@ -871,7 +906,7 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     new_target_xy, new_target_vel, new_h_xy, new_h_vel = _step_humans_orca(
         state.target_xy, state.target_vel, state.target_goal,
         state.human_xy, state.human_vel, state.human_goal, state.human_valid,
-        state.human_radius_arr, state.human_v_pref_arr,
+        state.human_radius_arr, state.human_v_pref_arr, state.orca_neighbor_dist,
         state.obstacle_segments, cfg, human_cfg,
     )
 
@@ -890,6 +925,20 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     needs_regoal = reached | is_stuck
     new_target_goal = jnp.where(needs_regoal, new_goal_proposal, state.target_goal)
 
+    # 2c') Non-target human end-goal re-sampling (matches paper end_goal_changing,
+    # crowd_sim_following.py:911-914): any human that reached its goal gets a new
+    # free-space goal. Without this, the 40 humans freeze at their goals into
+    # static clusters absent from training → inflates HCR/OCR (audit FIX2).
+    h_dist_to_goal = jnp.linalg.norm(state.human_goal - new_h_xy, axis=-1)        # (M,)
+    h_reached = h_dist_to_goal < state.human_radius_arr
+    k_hgoals = jax.random.split(k_humans, cfg.max_human_num)
+    new_h_goal_prop = jax.vmap(
+        lambda k: _sample_free(k, state.polygons, state.n_verts,
+                               state.valid_polygons, state.region_aabbs, cfg)
+    )(k_hgoals)                                                                    # (M, 2)
+    new_human_goal = jnp.where((h_reached & state.human_valid)[:, None],
+                               new_h_goal_prop, state.human_goal)
+
     # 2d) Recompute LiDAR + OGM via the paper-fidelity dual-scan filter
     #     (audit D4 + D8 extended): full scan includes 2-leg circles per
     #     human/target; static scan polygons only; cells are marked occupied
@@ -901,6 +950,8 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
         new_h_xy, new_h_vel, state.human_goal, state.human_valid,
         lidar_cfg, ogm_cfg,
     )
+    # B1 audit fix: binarize {-1, 0, +1} → {0, 1} to match paper crowd_sim_following.py:709.
+    new_ogm = jnp.where(new_ogm == 1, jnp.int8(1), jnp.int8(0))
     new_ogm_history = jnp.concatenate([state.ogm_history[1:], new_ogm[None]], axis=0)
 
     # Update stuck-detection buffer with new target position (ring buffer).
@@ -916,6 +967,7 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
         target_goal=new_target_goal,
         human_xy=new_h_xy,
         human_vel=new_h_vel,
+        human_goal=new_human_goal,
         ogm_history=new_ogm_history,
         target_recent_xy=new_recent_xy,
         target_recent_idx=new_recent_idx,

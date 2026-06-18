@@ -85,6 +85,50 @@ def gaussian_kl(mu_q, log_std_q, mu_p, log_std_p):
             - 0.5).sum(axis=-1)
 
 
+def diversity_loss(apply_fn, params, obs, key, pref_key='following_preference',
+                   sigma_pref: float = 0.5, alpha: float = 0.2):
+    """D³PO-style diversity regularizer for preference-conditioned policies.
+
+    Reference: "Preference Conditioned Multi-Objective RL: Decomposed,
+    Diversity-Driven Policy Optimization" (arXiv 2602.07764, NeurIPS 2026).
+
+    The loss enforces that the action-distribution distance between two
+    forward passes with the SAME state but DIFFERENT preferences is
+    PROPORTIONAL to the L1 distance between those preferences:
+
+        L_div = E_t [(KL(π(·|s_t, ω) || π(·|s_t, ω')) - α·|ω - ω'|)²]
+
+    Adding this to the actor loss prevents preference mode collapse — the
+    failure mode where 5 different preferences all map to the same action.
+
+    With our fixed log_std=0 (constant_std=True), KL collapses to
+    ||μ_a - μ_b||² / 2 — pure mean-distance.
+
+    Args:
+        apply_fn: model.apply.
+        params: current policy params.
+        obs: minibatch obs dict (contains ``pref_key``).
+        key: PRNG for distractor sampling.
+        pref_key: obs key for the preference scalar.
+        sigma_pref: std of Gaussian noise added to current pref to form a
+                    distractor preference. 0.5 covers ~1/4 of [-2, 2] range.
+        alpha: target slope KL/|Δω|. Larger → encourages stronger
+               preference-action sensitivity. 0.2 means a Δpref of 1
+               should produce ||Δμ||² ≈ 0.4 → ||Δμ|| ≈ 0.63 m/s diff.
+    """
+    pref = obs[pref_key]                                       # (B, 1, 1)
+    noise = jax.random.normal(key, pref.shape) * sigma_pref
+    pref_distractor = pref + noise
+    obs_distractor = dict(obs)
+    obs_distractor[pref_key] = pref_distractor
+
+    _, mu_a, ls_a = apply_fn(params, obs)
+    _, mu_b, ls_b = apply_fn(params, obs_distractor)
+    kl = gaussian_kl(mu_a, ls_a, mu_b, ls_b)                   # (B,)
+    target = alpha * jnp.abs(pref - pref_distractor).reshape(kl.shape)
+    return jnp.mean((kl - target) ** 2)
+
+
 # ----- GAE --------------------------------------------------------------------
 def compute_gae(rewards, values, dones, last_value, cfg: PPOConfig):
     """Generalised Advantage Estimation.
@@ -196,24 +240,27 @@ def collect_rollout(env_step_fn, env_reset_fn, apply_fn, params, state, obs,
 
 # ----- Train step --------------------------------------------------------------
 def update_minibatch(opt_state, params, apply_fn, optimizer, batch, cfg,
+                     mb_key=None,
                      axis_name: Optional[str] = None,
-                     kl_loss_fn=None, kl_weight: float = 0.0):
+                     aux_loss_fn=None):
     """One gradient step on a minibatch.
 
     If ``axis_name`` is set (data-parallel pmap), the per-device gradients are
     all-reduced via ``jax.lax.pmean`` before the optimizer step, so every
     replica applies the global mean gradient and stays bit-identical.
+
+    ``aux_loss_fn(params, obs, key) -> scalar`` is an optional additional
+    loss term (KL distillation, diversity, etc.) folded into the PPO loss
+    via a single value_and_grad so the joint gradient is correct. The
+    per-minibatch key ``mb_key`` lets the closure draw fresh random samples
+    (e.g. distractor preferences for the D³PO diversity term).
     """
     obs, action, old_log_prob, advantage, ret, value_old = batch
 
-    # When kl_loss_fn is supplied (stage-2 meta + guiding distillation), the
-    # gradient of the total loss = PPO loss + kl_weight * KL goes back to
-    # `params` exactly once — combine inside one value_and_grad so the joint
-    # gradient is correct (rather than summing two separately computed grads).
     def _total_loss(p):
         l, aux = ppo_loss(p, apply_fn, obs, action, old_log_prob, advantage, ret, value_old, cfg)
-        if kl_loss_fn is not None and kl_weight > 0.0:
-            l = l + kl_weight * kl_loss_fn(p, obs)
+        if aux_loss_fn is not None:
+            l = l + aux_loss_fn(p, obs, mb_key)
         return l, aux
 
     (loss, aux), grads = jax.value_and_grad(_total_loss, has_aux=True)(params)
@@ -227,7 +274,7 @@ def update_minibatch(opt_state, params, apply_fn, optimizer, batch, cfg,
 
 def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg, key,
                axis_name: Optional[str] = None,
-               kl_loss_fn=None, kl_weight: float = 0.0):
+               aux_loss_fn=None):
     """One PPO update phase: compute GAE then ppo_epoch × num_mini_batch grad steps.
 
     ``key`` seeds the per-epoch minibatch shuffle. Caller MUST advance the key
@@ -245,9 +292,9 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
         adv_mean = jax.lax.pmean(advantages.mean(), axis_name)
         adv_sqmean = jax.lax.pmean((advantages ** 2).mean(), axis_name)
         adv_std = jnp.sqrt(jnp.maximum(adv_sqmean - adv_mean ** 2, 0.0))
-        advantages = (advantages - adv_mean) / (adv_std + 1e-8)
+        advantages = (advantages - adv_mean) / (adv_std + 1e-5)
     else:
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-5)
 
     T, B = rollout.rewards.shape
     N = T * B
@@ -267,7 +314,7 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
 
     def epoch_body(carry, _):
         params, opt_state, key = carry
-        key, kshuf = jax.random.split(key)
+        key, kshuf, kdiv = jax.random.split(key, 3)
         perm = jax.random.permutation(kshuf, N)
         # Make mini-batches
         def mb_body(carry, mb_idx):
@@ -281,10 +328,11 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
                 returns_flat[idx],
                 values_flat[idx],
             )
+            mb_key = jax.random.fold_in(kdiv, mb_idx)
             params, opt_state, loss, aux = update_minibatch(
                 opt_state, params, apply_fn, optimizer, batch, cfg,
-                axis_name=axis_name,
-                kl_loss_fn=kl_loss_fn, kl_weight=kl_weight,
+                mb_key=mb_key, axis_name=axis_name,
+                aux_loss_fn=aux_loss_fn,
             )
             return (params, opt_state), (loss, aux)
         (params, opt_state), out = jax.lax.scan(
@@ -301,7 +349,10 @@ def ppo_update(params, opt_state, apply_fn, optimizer, rollout, last_value, cfg,
 
 def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
                axis_name: Optional[str] = None,
-               guiding_params=None, kl_weight: float = 0.0):
+               guiding_params=None, kl_weight: float = 0.0,
+               diversity_weight: float = 0.0,
+               diversity_alpha: float = 0.2,
+               diversity_sigma: float = 0.5):
     """Build the full jitted train function.
 
     ``env_reset(keys)`` and ``env_step(state, keys, actions)`` should already
@@ -323,21 +374,48 @@ def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
         optax.adam(cfg.lr, eps=1e-5),
     )
 
-    # V12 audit fix H3/H4: paper distillation uses ONE guiding network
-    # trained baseline-style with continuous preference_distance. The
-    # meta policy's obs already carries the matching ``following_preference``
-    # (derived from preference_distance in build_obs), so we just forward
-    # the guiding ONCE per minibatch with the SAME obs. log_std is fixed
-    # at 0 for both networks (H6 / paper constant_std=True), so the KL
-    # collapses to ||μ_m - μ_g||² / 2 — pure mean matching.
-    if guiding_params is not None and kl_weight > 0.0:
-        def _kl_loss_fn(params, obs):
-            _, mu_m, log_std_m = apply_fn(params, obs)
-            _, mu_g, log_std_g = apply_fn(guiding_params, obs)
-            # gaussian_kl handles arbitrary log_std broadcast correctly.
-            return gaussian_kl(mu_m, log_std_m, mu_g, log_std_g).mean()
+    # Combined aux loss closure (KL distillation + D³PO diversity).
+    use_kl = guiding_params is not None and kl_weight > 0.0
+    use_div = diversity_weight > 0.0
+
+    if use_kl or use_div:
+        def _aux_loss_fn(params, obs, key):
+            total = jnp.float32(0.0)
+            if use_kl:
+                # Grouped KL distillation (paper faithful): guiding_params is a
+                # tree-stacked pytree of the 5 discrete-preference guiding nets
+                # (leading axis 5). Each sample is distilled against the guiding
+                # net matching its OWN discrete preference. Mirrors original
+                # ppo_meta_guided.py grouped-KL (per-preference masked KL).
+                _, mu_m, log_std_m = apply_fn(params, obs)
+
+                def _one_guiding(gp):
+                    _, mu_g, ls_g = apply_fn(gp, obs)
+                    return mu_g, ls_g
+                mu_g_all, ls_g_all = jax.vmap(_one_guiding)(guiding_params)  # (5,B,A)
+                B = mu_m.shape[0]
+                # following_preference ∈ {-2..2} → guiding index {0..4}.
+                pref = obs['following_preference'].reshape(B)
+                gidx = jnp.clip(jnp.round(pref + 2.0), 0, 4).astype(jnp.int32)
+                rows = jnp.arange(B)
+                mu_g = mu_g_all[gidx, rows]    # (B,A) — per-sample matched guiding mean
+                # log_std is a FIXED constant (shape (A,), constant_std=True) and
+                # identical across all nets, so use it directly (no per-sample
+                # gather — ls_g_all is (5,A), not (5,B,A)).
+                log_std_g = ls_g_all[0]        # (A,)
+                total = total + kl_weight * gaussian_kl(
+                    mu_m, log_std_m, mu_g, log_std_g).mean()
+            if use_div:
+                # V14: preference mode-collapse fix per D³PO (arXiv 2602.07764).
+                # Forces policy's action-distribution distance between two prefs
+                # to be proportional to L1 preference distance — prevents the
+                # collapse where 5 prefs map to the same action.
+                total = total + diversity_weight * diversity_loss(
+                    apply_fn, params, obs, key,
+                    sigma_pref=diversity_sigma, alpha=diversity_alpha)
+            return total
     else:
-        _kl_loss_fn = None
+        _aux_loss_fn = None
 
     def train_one_update(carry, _):
         params, opt_state, state, obs, key = carry
@@ -353,7 +431,7 @@ def make_train(env_reset, env_step, apply_fn, cfg: PPOConfig,
         params, opt_state, mean_loss, _aux = ppo_update(
             params, opt_state, apply_fn, optimizer, rollout, last_value, cfg, k_upd,
             axis_name=axis_name,
-            kl_loss_fn=_kl_loss_fn, kl_weight=kl_weight,
+            aux_loss_fn=_aux_loss_fn,
         )
         mean_reward = rollout.rewards.mean()
         if axis_name is not None:

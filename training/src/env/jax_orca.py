@@ -82,7 +82,7 @@ class OrcaConfig(NamedTuple):
     time_horizon_obst: float = 1.0
     safety_space: float = 0.1
     max_speed: float = 1.0
-    num_iters: int = 10
+    num_iters: int = 30
     eps: float = 1e-6
 
 
@@ -288,19 +288,20 @@ def _project_to_velocity(v_pref, points, normals, active,
             slight infeasibility, then projecting back)
     """
     def body(_, v):
-        # signed distance to each line; negative means violated
-        # active=False ⇒ set distance to +∞ so it's never picked
-        offset = jnp.einsum('kd,kd->k', v[None, :] - points, normals)  # (K,)
-        offset = jnp.where(active, offset, jnp.inf)
-        # most-violated half-plane (most-negative offset)
-        worst = jnp.argmin(offset)
-        worst_offset = offset[worst]
-        n = normals[worst]
-        # project only if violated
-        delta = jnp.where(worst_offset < 0,
-                          -worst_offset * n,
-                          jnp.zeros_like(v))
-        v = v + delta
+        # FIX3: project onto ALL violated half-planes simultaneously (averaged
+        # Jacobi correction), not just the single most-violated one. The old
+        # single-worst projection oscillates in dense (40-agent) pile-ups and
+        # leaves residual overlaps in 10 iters → agents clip each other / the
+        # robot's path, producing unrealistic crowd motion. Averaging the
+        # per-constraint corrections moves v toward satisfying all of them and
+        # converges; we also raise num_iters (config 10→30).
+        offset = jnp.einsum('kd,kd->k', v[None, :] - points, normals)  # (K,) signed dist
+        violated = active & (offset < 0.0)
+        # per-constraint correction: project v orthogonally onto that line.
+        corr = jnp.where(violated[:, None], (-offset)[:, None] * normals,
+                         jnp.zeros_like(normals))                        # (K, 2)
+        n_viol = jnp.maximum(jnp.sum(violated).astype(v.dtype), 1.0)
+        v = v + jnp.sum(corr, axis=0) / n_viol
         # re-clip speed
         sp = jnp.linalg.norm(v) + eps
         v = v * jnp.minimum(1.0, max_speed / sp)

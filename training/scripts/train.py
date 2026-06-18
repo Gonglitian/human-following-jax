@@ -52,7 +52,8 @@ def main():
     ap.add_argument('--num-steps', type=int, default=30, help='rollout length per update')
     ap.add_argument('--ppo-epoch', type=int, default=5)
     ap.add_argument('--num-mini-batch', type=int, default=8)
-    ap.add_argument('--total-timesteps', type=int, default=5_000_000)
+    ap.add_argument('--total-timesteps', type=int, default=30_000_000,
+                    help='paper arguments.py:113-118 default num_env_steps=30e6')
     ap.add_argument('--lr', type=float, default=4e-5)
     ap.add_argument('--clip-param', type=float, default=0.02)
     ap.add_argument('--gamma', type=float, default=0.99)
@@ -70,7 +71,8 @@ def main():
                          '2 = meta (paper pure_rl_meta_guided). Audit C1/C2/C12.')
     ap.add_argument('--n-boxes', type=int, default=6)
     ap.add_argument('--max-steps', type=int, default=200)
-    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--seed', type=int, default=215,
+                    help='paper arguments.py:47 default')
     ap.add_argument('--output', type=str, default='runs',
                     help='dir for checkpoint + log. Will create subdir by timestamp.')
     ap.add_argument('--log-interval', type=int, default=10, help='print every N updates')
@@ -82,10 +84,21 @@ def main():
     ap.add_argument('--fixed-preference', type=int, default=-1,
                     help='If 0..4, pin every env to this preference index '
                          '(stage-1 guiding-policy training). -1 = random (default).')
-    ap.add_argument('--potential-reward-weight', type=float, default=0.0,
-                    help='Coefficient on Ng-style potential-based shaping '
-                         '(stage-1: ~1.0 to teach distance keeping; '
-                         'stage-2: 0.0).')
+    ap.add_argument('--potential-reward-weight', type=float, default=1.0,
+                    help='Coefficient on Ng-style potential-based shaping. '
+                         'Paper baseline (pure_rl_baseline) uses 1.0 in '
+                         'reward = 1.0 * (potential_cur - prev_potential). '
+                         'Set to 0 for stage 2 meta-distillation only.')
+    ap.add_argument('--dense-distance-weight', type=float, default=0.0,
+                    help='V14.2: additive absolute-distance penalty '
+                         '-w·|target_dist - preference|. 0 disables. '
+                         'Try 0.1 to add a dense pref-following signal on '
+                         'top of differential potential shaping.')
+    ap.add_argument('--collision-penalty', type=float, default=-20.0,
+                    help='V14.6: terminal collision penalty. Paper default '
+                         '-20. With dense distance reward summing to -400 '
+                         '/episode worst-case, collision is too cheap to '
+                         'avoid; try -100 to make HCR avoidance dominate.')
     # Stage-2 distillation: load 5 pre-trained guiding policies and add a
     # KL(meta || guiding[pref_per_sample]) penalty to the PPO loss. The dir
     # must contain {0,1,2,3,4}.pkl files matching the 5 preference indices.
@@ -96,6 +109,17 @@ def main():
     ap.add_argument('--kl-weight', type=float, default=0.0,
                     help='Weight of the KL distillation term in the PPO loss. '
                          'Matches original PyTorch impl 0.01. 0 disables.')
+    # D³PO diversity regularizer (V14): prevents preference mode collapse by
+    # forcing KL(π(·|s,ω) || π(·|s,ω')) ≈ alpha * |ω - ω'|.
+    ap.add_argument('--diversity-weight', type=float, default=0.0,
+                    help='Weight of D³PO diversity loss. 0 disables. '
+                         'Try 1.0 to enable.')
+    ap.add_argument('--diversity-alpha', type=float, default=0.2,
+                    help='Target slope KL/|Δω| in diversity loss. '
+                         'Larger → stronger preference-action sensitivity.')
+    ap.add_argument('--diversity-sigma', type=float, default=0.5,
+                    help='Std of Gaussian noise for distractor preference '
+                         'sampling. 0.5 covers ~1/4 of pref range [-2, 2].')
     # W&B
     ap.add_argument('--wandb-project', type=str, default='human-following-jax')
     ap.add_argument('--wandb-entity', type=str, default=None)
@@ -116,9 +140,10 @@ def main():
           f'(local={local_num_envs}/device)')
 
     # ---- Configs ----
-    # Stage-conditional human_num default (audit C12).
+    # B3 audit fix: paper pure_rl_meta_guided branch keeps sim.human_num=40
+    # in stage 2 (config.py:60). We previously overrode to 30 — removed.
     if args.human_num is None:
-        human_num = 30 if args.stage == 2 else 40
+        human_num = 40
     else:
         human_num = args.human_num
     env_cfg = EnvConfig(
@@ -129,6 +154,8 @@ def main():
         max_steps=args.max_steps,
         fixed_pref_index=args.fixed_preference,
         potential_reward_weight=args.potential_reward_weight,
+        dense_distance_reward_weight=args.dense_distance_weight,
+        collision_penalty=args.collision_penalty,
     )
     lidar_cfg = LidarConfig(n_rays=args.n_rays)
     ogm_cfg = OgmConfig()
@@ -230,20 +257,26 @@ def main():
     # to it for legacy v11 dirs.
     guiding_params = None
     if args.guiding_policies_dir and args.kl_weight > 0.0:
+        # Paper faithful: load the 5 discrete-preference guiding policies
+        # (0.pkl..4.pkl, one per preference index) and tree-stack them so the
+        # PPO grouped-KL term can distill each sample against its matching net.
         gp_dir = Path(args.guiding_policies_dir)
-        gp_path = gp_dir / 'guiding.pkl'
-        if not gp_path.exists():
-            gp_path = gp_dir / '0.pkl'   # legacy fallback
-        if not gp_path.exists():
-            raise SystemExit(
-                f'Guiding policy missing in {gp_dir}; expected guiding.pkl '
-                f'(v12) or legacy 0.pkl.')
-        with open(gp_path, 'rb') as f:
-            guiding_params = pickle.load(f)
-        print(f'[train] loaded single guiding policy from {gp_path}')
-        wandb.config.update({'stage': 2, 'guiding_policies': 1},
+        gp_list = []
+        for i in range(5):
+            gp_path = gp_dir / f'{i}.pkl'
+            if not gp_path.exists():
+                raise SystemExit(
+                    f'Guiding policy {gp_path} missing; stage-2 grouped-KL '
+                    f'distillation needs all 5 of 0.pkl..4.pkl.')
+            with open(gp_path, 'rb') as f:
+                gp_list.append(pickle.load(f))
+        # tree-stack the 5 param pytrees → leading axis 5 on every leaf.
+        guiding_params = jax.tree_util.tree_map(
+            lambda *xs: jnp.stack(xs, axis=0), *gp_list)
+        print(f'[train] loaded 5 guiding policies from {gp_dir} (0..4.pkl)')
+        wandb.config.update({'stage': 2, 'guiding_policies': 5},
                             allow_val_change=True)
-        print(f'[train] stage-2 distillation: kl_weight={args.kl_weight}')
+        print(f'[train] stage-2 grouped-KL distillation: kl_weight={args.kl_weight}')
     else:
         wandb.config.update({'stage': 1 if args.fixed_preference >= 0 else 0,
                               'guiding_policies': 0}, allow_val_change=True)
@@ -254,7 +287,13 @@ def main():
     train_fn, optimizer = make_train(
         env_reset_v, env_step_for_ppo, apply_fn, ppo_cfg, axis_name=axis_name,
         guiding_params=guiding_params, kl_weight=args.kl_weight,
+        diversity_weight=args.diversity_weight,
+        diversity_alpha=args.diversity_alpha,
+        diversity_sigma=args.diversity_sigma,
     )
+    if args.diversity_weight > 0.0:
+        print(f'[train] D³PO diversity loss enabled: weight={args.diversity_weight} '
+              f'alpha={args.diversity_alpha} sigma={args.diversity_sigma}')
     if use_pmap:
         # static_broadcasted_argnums=(5,): n_updates is the 6th positional
         # arg (params, opt_state, state, obs, key, n_updates).

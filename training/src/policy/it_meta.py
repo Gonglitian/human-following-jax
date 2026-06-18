@@ -143,7 +143,14 @@ class ITMetaPolicy(nn.Module):
     action_dim: int = 2
     max_human_num: int = 45
     feature_dim: int = 256
-    output_size: int = 64
+    # V13 audit Bug A: paper sets output_size = args.human_node_output_size = 256
+    # (interaction_transformer.py:145, args.py:human_node_output_size default 256).
+    # Actor/critic heads are Linear(output_size, hidden_size) with
+    # hidden_size = output_size, so 256→256 → 256→256 in paper vs our
+    # previous 64→64 → 64→64 (16× fewer params per head). This severely
+    # limited the policy's capacity to represent preference-conditioned
+    # behavior. Restoring to 256.
+    output_size: int = 256
 
     @nn.compact
     def __call__(self, obs):
@@ -208,15 +215,18 @@ class ITMetaPolicy(nn.Module):
         critic_h = nn.tanh(nn.Dense(self.output_size, kernel_init=_ortho2, bias_init=_zeros)(h))
         critic_h = nn.tanh(nn.Dense(self.output_size, kernel_init=_ortho2, bias_init=_zeros)(critic_h))
 
-        # 7) Value (gain=1.0) + action mean (gain=0.01, PPO small-final-layer trick) + log_std.
-        # Paper sets config.policy.constant_std=True (network_utils.py:31-44) — the
-        # ``AddBias._bias`` is a plain tensor, not nn.Parameter, so log_std stays
-        # frozen at 0 (std=1). Matching this is critical because the KL
-        # distillation in stage 2 is then ||μ_meta - μ_g||² / 2 — pure
-        # mean-matching with no variance mismatch driving the gradient.
-        value = nn.Dense(1, kernel_init=_ortho1, bias_init=_zeros)(critic_h)
-        action_mean = nn.Dense(self.action_dim, kernel_init=_ortho_small, bias_init=_zeros)(actor_h)
-        action_log_std = jnp.zeros((self.action_dim,))  # FIXED, not a param
+        # 7) Value + action mean + log_std. V15 audit fixes Bug C/D:
+        # - Bug D: paper interaction_transformer.py:214 uses orth(sqrt(2)) for
+        #   critic_linear (same `init_` lambda as actor/critic body). We
+        #   previously used gain 1.0.
+        # - Bug C: paper distributions.py:82-84 builds the action-mean Linear
+        #   with `init_ = lambda m: init(m, orthogonal_, constant_(0))` — no
+        #   gain passed → torch default gain=1.0, NOT the PPO 0.01 small-
+        #   final-layer trick we previously used. Aligning to 1.0.
+        # log_std fixed at 0 (constant_std=True, network_utils.py:31-44).
+        value = nn.Dense(1, kernel_init=_ortho2, bias_init=_zeros)(critic_h)
+        action_mean = nn.Dense(self.action_dim, kernel_init=_ortho1, bias_init=_zeros)(actor_h)
+        action_log_std = jnp.zeros((self.action_dim,))
         return value, action_mean, action_log_std
 
 

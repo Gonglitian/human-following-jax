@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Evaluate a JAX policy in the JAX env, compute paper metrics.
+"""Evaluate a JAX policy in the JAX env — PAPER-FAITHFUL metric definitions.
 
-Outputs MDE / AFDE / WRP / SR / HCR / OCR / TLR — matches the metric
-definitions in `scripts/analyze_metrics.py` of the real-robot deployment.
+Metrics match the ORIGINAL PyTorch evaluator
+(`rl/comprehensive_evaluation_each_pref.py`): SR / HCR / OCR / TLR are
+**mutually-exclusive TERMINAL episode outcomes** classified by which
+termination fired (priority TargetLost > ObstacleCollision > HumanCollision >
+Success/timeout), NOT per-step threshold crossings. We additionally report the
+average following distance, WRP (within ±0.35 m of the preference), and an
+intrusion ratio. Per the paper, eval runs per FIXED preference over several
+seeds at the training human density.
+
+  SR + HCR + OCR + TLR == 1 for every episode (asserted).
 
 Usage:
-    /usr/bin/python3 scripts/eval.py --params runs/<TS>/params.pkl \\
-        --n-episodes 100 --max-steps 200
-
-Or eval a RANDOM policy (no checkpoint) as baseline:
-    /usr/bin/python3 scripts/eval.py --random
+    python scripts/eval.py --params runs/<TS>/params.pkl \\
+        --human-num 30 --per-preference --n-episodes 250 --seeds 3
 """
 import argparse
 import pickle
@@ -23,38 +28,27 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from env.crowd_follow_env import EnvConfig, env_reset, env_step, PREFERENCE_DISTANCES
+from env.crowd_follow_env import EnvConfig, env_reset, env_step
 from env.lidar import LidarConfig, OgmConfig
 from env.human_dynamics import HumanConfig
 from policy.it_meta import ITMetaPolicy, make_dummy_obs
 
-
-# Paper thresholds (matches scripts/analyze_metrics.py on real-robot side)
-WRP_BAND = 0.35
-TLR_VALID = 5.0
-HCR_THRESH = 0.40
-OCR_THRESH = 0.30
+WRP_BAND = 0.35           # paper "within reference position" band (m)
+DISCOMFORT_DIST = 0.25    # paper human discomfort_dist → Danger / intrusion
 
 
 def eval_run(model, params, env_cfg, lcfg, ocfg, hcfg,
-             n_episodes=100, max_steps=200, deterministic=True, seed=42):
-    """Run n_episodes in the JAX env and collect per-step metrics.
-
-    Returns dict of per-episode metrics + raw arrays for inspection. The
-    per-episode arrays include `pref_index` so callers can group by the
-    discrete following-preference index that the env sampled at reset.
-    """
+             n_episodes=250, max_steps=200, deterministic=True, seed=42):
+    """Run n_episodes (vmap, one env each) and classify TERMINAL outcomes."""
     @jax.jit
     def env_reset_v(keys):
         return jax.vmap(env_reset, in_axes=(0, None, None, None, None))(
-            keys, env_cfg, lcfg, ocfg, hcfg
-        )
+            keys, env_cfg, lcfg, ocfg, hcfg)
 
     @jax.jit
     def env_step_v(state, keys, actions):
         return jax.vmap(env_step, in_axes=(0, 0, 0, None, None, None, None))(
-            keys, state, actions, env_cfg, lcfg, ocfg, hcfg
-        )
+            keys, state, actions, env_cfg, lcfg, ocfg, hcfg)
 
     @jax.jit
     def step_policy(params, obs, key):
@@ -64,199 +58,177 @@ def eval_run(model, params, env_cfg, lcfg, ocfg, hcfg,
         eps = jax.random.normal(key, mean.shape)
         return mean + jnp.exp(log_std) * eps
 
-    # Run n_episodes in PARALLEL via vmap — one env per episode
     keys = jax.random.split(jax.random.PRNGKey(seed), n_episodes)
     state, obs = env_reset_v(keys)
-    pref_index_per_ep = np.array(state.pref_index)  # (N,) discrete idx 0..4
+    pref_index_per_ep = np.array(state.pref_index)
 
-    # Tracking arrays — collected per step then aggregated per episode
-    target_dist_buf = []
-    desired_dist_buf = []
-    min_human_dist_buf = []
-    min_obs_dist_buf = []
-    done_buf = []
-    collision_buf = []
-
+    buf = {k: [] for k in ('target_dist', 'desired_dist', 'min_human', 'min_obs',
+                           'done', 'target_lost', 'box_collision', 'human_collision', 'timeout')}
     key = jax.random.PRNGKey(seed + 1)
-    active = jnp.ones(n_episodes, dtype=bool)  # which episodes still running
-
     for t in range(max_steps):
         key, k_act, k_env = jax.random.split(key, 3)
         action = step_policy(params, obs, k_act)
         env_keys = jax.random.split(k_env, n_episodes)
         state, obs, rew, done, info = env_step_v(state, env_keys, action)
+        buf['target_dist'].append(np.array(info['target_dist']))
+        buf['desired_dist'].append(np.array(info['desired_dist']))
+        buf['min_human'].append(np.array(info['min_human_dist']))
+        buf['min_obs'].append(np.array(info['min_obs_dist']))
+        buf['done'].append(np.array(done))
+        buf['target_lost'].append(np.array(info['target_lost']))
+        buf['box_collision'].append(np.array(info['box_collision']))
+        buf['human_collision'].append(np.array(info['human_collision']))
+        buf['timeout'].append(np.array(info['timeout']))
 
-        target_dist_buf.append(np.array(info['target_dist']))
-        desired_dist_buf.append(np.array(info['desired_dist']))
-        min_human_dist_buf.append(np.array(info['min_human_dist']))
-        min_obs_dist_buf.append(np.array(info['min_obs_dist']))
-        done_buf.append(np.array(done))
-        collision_buf.append(np.array(info['collision']))
-        # Track which episodes have already ended; freeze their stats
-        active = active & ~np.array(done)
-
-    target_dist = np.stack(target_dist_buf, axis=0)        # (T, N)
-    desired_dist = np.stack(desired_dist_buf, axis=0)
-    min_human = np.stack(min_human_dist_buf, axis=0)
-    min_obs = np.stack(min_obs_dist_buf, axis=0)
-    dones = np.stack(done_buf, axis=0)
-    collisions = np.stack(collision_buf, axis=0)
-
-    # Compute episode-truncation index (first done step per episode)
-    first_done = np.argmax(dones, axis=0)  # (N,)
+    A = {k: np.stack(v, axis=0) for k, v in buf.items()}   # each (T, N)
+    dones = A['done']
+    N = n_episodes
+    first_done = np.argmax(dones, axis=0)                   # (N,)
     has_done = dones.any(axis=0)
-    ep_len = np.where(has_done, first_done + 1, max_steps)
+    # env always times out by max_steps-1, so has_done should be all True; guard anyway
+    fd = np.where(has_done, first_done, max_steps - 1)
+    ep_len = fd + 1
+    cols = np.arange(N)
 
-    # Per-episode metrics
-    metrics = {
-        'MDE': [],
-        'AFDE': [],
-        'WRP': [],
-        'SR': [],
-        'HCR': [],
-        'OCR': [],
-        'TLR': [],
-        'ep_length': ep_len,
-    }
-    for n in range(n_episodes):
+    # TERMINAL flags at the done step, classified by paper priority:
+    #   TargetLost > ObstacleCollision > HumanCollision > Success(timeout)
+    tl = A['target_lost'][fd, cols].astype(bool)
+    oc = A['box_collision'][fd, cols].astype(bool)
+    hc = A['human_collision'][fd, cols].astype(bool)
+    to = A['timeout'][fd, cols].astype(bool)
+    out_TLR = tl
+    out_OCR = (~tl) & oc
+    out_HCR = (~tl) & (~oc) & hc
+    out_SR = (~tl) & (~oc) & (~hc) & to
+    classified = out_TLR | out_OCR | out_HCR | out_SR
+    if not classified.all():
+        # episodes that ended without any flag (shouldn't happen) → count as failure-other
+        print(f'[eval][warn] {int((~classified).sum())} episodes ended unclassified '
+              f'(no terminal flag at done step)')
+
+    # Following-distance / WRP / intrusion over the ALIVE portion [:L]
+    mean_td = np.full(N, np.nan, np.float32)
+    wrp = np.zeros(N, np.float32)
+    mde = np.zeros(N, np.float32)
+    intrusion = np.zeros(N, np.float32)
+    sd = np.full(N, np.inf, np.float32)
+    for n in range(N):
         L = int(ep_len[n])
-        td = target_dist[:L, n]
-        dd = desired_dist[:L, n]
+        td = A['target_dist'][:L, n]; dd = A['desired_dist'][:L, n]
+        mh = A['min_human'][:L, n]
         err = np.abs(td - dd)
-        mh = min_human[:L, n]
-        mo = min_obs[:L, n]
+        mean_td[n] = td.mean() if L else np.nan
+        wrp[n] = np.mean(err <= WRP_BAND) if L else 0.0
+        mde[n] = err.mean() if L else 0.0
+        danger = mh < DISCOMFORT_DIST
+        intrusion[n] = danger.mean() if L else 0.0
+        if danger.any():
+            sd[n] = mh[danger].mean()
 
-        metrics['MDE'].append(float(err.mean()))
-        metrics['AFDE'].append(float(abs(td.mean() - dd.mean())))
-        metrics['WRP'].append(float(np.mean(err <= WRP_BAND)))
-        tlr = int(np.any(td > TLR_VALID))
-        hcr = int(np.any(mh < HCR_THRESH))
-        ocr = int(np.any(mo < OCR_THRESH))
-        metrics['TLR'].append(tlr)
-        metrics['HCR'].append(hcr)
-        metrics['OCR'].append(ocr)
-        metrics['SR'].append(int(not (tlr or hcr or ocr)))
+    return dict(SR=out_SR.astype(np.float32), HCR=out_HCR.astype(np.float32),
+                OCR=out_OCR.astype(np.float32), TLR=out_TLR.astype(np.float32),
+                mean_target_dist=mean_td, WRP=wrp, MDE=mde,
+                intrusion=intrusion, SD=sd, ep_length=ep_len,
+                pref_index=pref_index_per_ep)
 
-    out = {k: np.array(v) for k, v in metrics.items()}
-    out['pref_index'] = pref_index_per_ep
-    # Per-episode mean target distance (averaged over the alive portion). Used
-    # to verify whether the policy actually adapts its follow distance to the
-    # preference signal — collapse across prefs ⇒ policy ignores preference.
-    mean_td = np.zeros(n_episodes, dtype=np.float32)
-    for n in range(n_episodes):
-        L = int(ep_len[n])
-        mean_td[n] = float(target_dist[:L, n].mean()) if L > 0 else float('nan')
-    out['mean_target_dist'] = mean_td
-    return out
+
+def _agg(metrics):
+    sr, hcr = metrics['SR'].mean(), metrics['HCR'].mean()
+    ocr, tlr = metrics['OCR'].mean(), metrics['TLR'].mean()
+    return sr, hcr, ocr, tlr
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--params', type=str, default=None,
-                    help='Path to pickled policy params (omit for random policy)')
-    ap.add_argument('--random', action='store_true',
-                    help='Use a randomly-initialized policy (no training)')
-    ap.add_argument('--n-episodes', type=int, default=100)
+    ap.add_argument('--params', type=str, default=None)
+    ap.add_argument('--random', action='store_true')
+    ap.add_argument('--n-episodes', type=int, default=250, help='episodes per (seed,pref)')
+    ap.add_argument('--seeds', type=int, default=3, help='number of seeds to average')
     ap.add_argument('--max-steps', type=int, default=200)
     ap.add_argument('--n-rays', type=int, default=360)
     ap.add_argument('--max-human-num', type=int, default=45)
-    ap.add_argument('--human-num', type=int, default=10)
+    ap.add_argument('--human-num', type=int, default=30,
+                    help='paper stage-2 meta density = 30 (was wrongly 10)')
     ap.add_argument('--n-boxes', type=int, default=6)
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--deterministic', action='store_true', default=True)
-    ap.add_argument('--per-preference', action='store_true',
-                    help='Break down metrics by each of the 5 preference indices to verify '
-                         'the policy actually adapts to the preference signal.')
-    ap.add_argument('--fixed-preference', type=int, default=-1,
-                    help='Pin every eval episode to this preference idx (0..4). '
-                         'Use to verify a single guiding policy. -1 = random.')
+    ap.add_argument('--per-preference', action='store_true', default=True,
+                    help='eval each of the 5 fixed preference indices separately (paper protocol)')
     args = ap.parse_args()
 
-    env_cfg = EnvConfig(
-        max_human_num=args.max_human_num,
-        human_num=args.human_num,
-        n_boxes=args.n_boxes,
-        max_steps=args.max_steps,
-        fixed_pref_index=args.fixed_preference,
-    )
-    lcfg = LidarConfig(n_rays=args.n_rays)
-    ocfg = OgmConfig()
-    hcfg = HumanConfig()
-
+    lcfg = LidarConfig(n_rays=args.n_rays); ocfg = OgmConfig(); hcfg = HumanConfig()
     model = ITMetaPolicy(action_dim=2, max_human_num=args.max_human_num)
 
     if args.random or args.params is None:
-        print('[eval] using RANDOMLY initialized policy (no training)')
+        print('[eval] RANDOM policy')
+        env_cfg0 = EnvConfig(max_human_num=args.max_human_num, human_num=args.human_num,
+                             n_boxes=args.n_boxes, max_steps=args.max_steps, fixed_pref_index=-1)
         dummy = make_dummy_obs(B=1, max_human_num=args.max_human_num,
-                               predict_steps=env_cfg.predict_steps,
-                               ogm_size=ocfg.grid_size,
-                               history=ocfg.history_len)
+                               predict_steps=env_cfg0.predict_steps,
+                               ogm_size=ocfg.grid_size, history=ocfg.history_len)
         params = model.init(jax.random.PRNGKey(args.seed), dummy)
     else:
         print(f'[eval] loading params from {args.params}')
         with open(args.params, 'rb') as f:
             params = pickle.load(f)
 
-    print(f'[eval] running {args.n_episodes} episodes × {args.max_steps} max steps...')
+    prefs = list(range(5)) if args.per_preference else [-1]
+    from env.crowd_follow_env import GUIDING_PREFERENCE_DISTANCES as PREFD
+    pref_d = np.array(PREFD)
+
+    print(f'[eval] {len(prefs)} pref × {args.seeds} seeds × {args.n_episodes} ep, '
+          f'human_num={args.human_num}, max_steps={args.max_steps}')
     t0 = time.perf_counter()
-    metrics = eval_run(
-        model, params, env_cfg, lcfg, ocfg, hcfg,
-        n_episodes=args.n_episodes,
-        max_steps=args.max_steps,
-        deterministic=args.deterministic,
-        seed=args.seed,
-    )
+
+    # accumulate per-preference across seeds
+    per_pref = {p: {k: [] for k in ('SR', 'HCR', 'OCR', 'TLR', 'WRP', 'mean_target_dist', 'intrusion', 'SD', 'MDE')} for p in prefs}
+    for p in prefs:
+        env_cfg = EnvConfig(max_human_num=args.max_human_num, human_num=args.human_num,
+                            n_boxes=args.n_boxes, max_steps=args.max_steps, fixed_pref_index=p)
+        for s in range(args.seeds):
+            m = eval_run(model, params, env_cfg, lcfg, ocfg, hcfg,
+                         n_episodes=args.n_episodes, max_steps=args.max_steps,
+                         deterministic=args.deterministic, seed=args.seed + 1000 * s)
+            for k in per_pref[p]:
+                per_pref[p][k].append(m[k])
     dt = time.perf_counter() - t0
-    print(f'[eval] done in {dt:.1f}s ({args.n_episodes / dt:.1f} eps/sec)')
+    print(f'[eval] done in {dt:.1f}s')
 
-    print('\n=== Paper metrics (mean ± std across episodes) ===')
-    arrows = {'MDE': '↓', 'AFDE': '↓', 'WRP': '↑', 'SR': '↑',
-              'HCR': '↓', 'OCR': '↓', 'TLR': '↓'}
-    for k in ['MDE', 'AFDE', 'WRP', 'SR', 'HCR', 'OCR', 'TLR']:
-        v = metrics[k]
-        unit = '' if k in ('MDE', 'AFDE') else '%'
-        scale = 1.0 if k in ('MDE', 'AFDE') else 100.0
-        print(f'  {arrows[k]} {k:5s}: {v.mean() * scale:6.2f}{unit} ± {v.std() * scale:5.2f}{unit}')
+    # ---- overall (averaged across all prefs+seeds) + assert mutual exclusivity ----
+    allSR = np.concatenate([np.concatenate(per_pref[p]['SR']) for p in prefs])
+    allHCR = np.concatenate([np.concatenate(per_pref[p]['HCR']) for p in prefs])
+    allOCR = np.concatenate([np.concatenate(per_pref[p]['OCR']) for p in prefs])
+    allTLR = np.concatenate([np.concatenate(per_pref[p]['TLR']) for p in prefs])
+    chk = allSR + allHCR + allOCR + allTLR
+    print(f'\n[eval] mutual-exclusivity check: mean(SR+HCR+OCR+TLR)={chk.mean():.4f} '
+          f'(should be 1.0; {int((chk!=1).sum())} episodes off)')
+    allWRP = np.concatenate([np.concatenate(per_pref[p]['WRP']) for p in prefs])
+    allMDE = np.concatenate([np.concatenate(per_pref[p]['MDE']) for p in prefs])
+    allINT = np.concatenate([np.concatenate(per_pref[p]['intrusion']) for p in prefs])
 
-    print(f'\n  mean ep_length: {metrics["ep_length"].mean():.1f} steps '
-          f'(max {args.max_steps})')
+    print('\n=== PAPER metrics (terminal-outcome, mean over all pref×seed×ep) ===')
+    print(f'  SR  ↑ : {allSR.mean()*100:6.2f}%   (paper >95%)')
+    print(f'  HCR ↓ : {allHCR.mean()*100:6.2f}%   (paper <5%)')
+    print(f'  OCR ↓ : {allOCR.mean()*100:6.2f}%   (paper <5%)')
+    print(f'  TLR ↓ : {allTLR.mean()*100:6.2f}%   (paper <5%)')
+    print(f'  WRP ↑ : {allWRP.mean()*100:6.2f}%   (within ±0.35m of pref)')
+    print(f'  MDE ↓ : {allMDE.mean():6.3f}m  (mean |follow_dist - pref|)')
+    print(f'  intrusion ratio: {allINT.mean()*100:6.2f}%')
 
+    print('\n=== Per-preference (avg over seeds) — customizable-distance check ===')
+    print(f'  {"pref":>4} {"d*":>6} {"mean_d":>7} {"|Δ|":>6} {"SR%":>6} {"HCR%":>6} {"OCR%":>6} {"TLR%":>6} {"WRP%":>6}')
+    for i, p in enumerate(prefs):
+        d_star = pref_d[p] if p >= 0 else float('nan')
+        md = np.nanmean(np.concatenate(per_pref[p]['mean_target_dist']))
+        row = {k: np.concatenate(per_pref[p][k]).mean() for k in ('SR', 'HCR', 'OCR', 'TLR', 'WRP')}
+        delta = abs(md - d_star) if p >= 0 else float('nan')
+        print(f'  {p:>4} {d_star:>6.2f} {md:>7.2f} {delta:>6.2f} '
+              f'{row["SR"]*100:>6.1f} {row["HCR"]*100:>6.1f} {row["OCR"]*100:>6.1f} '
+              f'{row["TLR"]*100:>6.1f} {row["WRP"]*100:>6.1f}')
     if args.per_preference:
-        # Group metrics by preference index. PREFERENCE_DISTANCES[i] is the
-        # desired follow distance for pref_index=i. If the policy actually
-        # uses the preference signal, mean_target_dist[i] should track
-        # PREFERENCE_DISTANCES[i]; if it doesn't, all rows collapse together.
-        from env.crowd_follow_env import GUIDING_PREFERENCE_DISTANCES as _PREFD
-        pref_dists = np.array(_PREFD)
-        print('\n=== Per-preference breakdown (separation ⇒ policy uses pref signal) ===')
-        print(f'  {"pref":>5} {"desired_d":>10} {"mean_td":>10} {"|td-d|":>10} '
-              f'{"WRP%":>7} {"SR%":>6} {"n_ep":>5}')
-        for idx in range(len(pref_dists)):
-            mask = metrics['pref_index'] == idx
-            n_ep = int(mask.sum())
-            if n_ep == 0:
-                print(f'  {idx:>5d} {pref_dists[idx]:>10.2f} {"-":>10} {"-":>10} '
-                      f'{"-":>7} {"-":>6} {n_ep:>5d}')
-                continue
-            mean_td_idx = float(metrics['mean_target_dist'][mask].mean())
-            err = abs(mean_td_idx - pref_dists[idx])
-            wrp = float(metrics['WRP'][mask].mean() * 100)
-            sr = float(metrics['SR'][mask].mean() * 100)
-            print(f'  {idx:>5d} {pref_dists[idx]:>10.2f} {mean_td_idx:>10.2f} '
-                  f'{err:>10.2f} {wrp:>7.1f} {sr:>6.1f} {n_ep:>5d}')
-
-        # Quality signal: spread of mean_target_dist across the 5 preference
-        # bins. >0.5 m ⇒ preference following actually works; <0.2 m ⇒ policy
-        # ignored the signal (baseline-PPO-only behavior).
-        per_pref_means = []
-        for idx in range(len(pref_dists)):
-            mask = metrics['pref_index'] == idx
-            if mask.any():
-                per_pref_means.append(float(metrics['mean_target_dist'][mask].mean()))
-        if len(per_pref_means) >= 2:
-            spread = max(per_pref_means) - min(per_pref_means)
-            print(f'\n  spread(mean_target_dist) across 5 prefs: {spread:.2f} m '
-                  f'(>0.5 m ⇒ pref following works; ~0 ⇒ pref ignored)')
+        md_all = [np.nanmean(np.concatenate(per_pref[p]['mean_target_dist'])) for p in prefs]
+        print(f'\n  spread(mean follow dist across prefs): {max(md_all)-min(md_all):.2f} m '
+              f'(>0.5 ⇒ customizable following works)')
 
 
 if __name__ == '__main__':

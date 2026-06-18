@@ -41,3 +41,7 @@ ros2_frequency_log_*/
 runs/
 wandb/
 *.pkl
+
+# Original PyTorch source (reference only, not project-managed)
+reference/
+ckpts/
