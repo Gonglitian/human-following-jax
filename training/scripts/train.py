@@ -130,6 +130,26 @@ def main():
     ap.add_argument('--wandb-mode', type=str, default='online',
                     choices=['online', 'offline', 'disabled'])
     ap.add_argument('--wandb-tags', type=str, nargs='*', default=None)
+    # ---- CRL / PPO-Lagrangian (stage-1 guiding; paper §3.1, lidar_crl branch) ----
+    ap.add_argument('--constrain-cost', action='store_true',
+                    help='Train stage-1 guiding via PPO-Lagrangian constrained RL '
+                         '(following + human/obstacle-safety costs). Single-device; '
+                         'forces reward-shaping off (reward = terminal-only).')
+    ap.add_argument('--following-cost-limit', type=float, default=15.0,
+                    help='Equality target ℓ for the following (distance) cost. Vary '
+                         'across the 5 guiding (paper: 9 / 12.5 / 16 / 19.5 / 23).')
+    ap.add_argument('--human-safety-cost-limit', type=float, default=1.95)
+    ap.add_argument('--obstacle-safety-cost-limit', type=float, default=0.8)
+    ap.add_argument('--following-lag-init', type=float, default=0.0)
+    ap.add_argument('--human-safety-lag-init', type=float, default=0.01)
+    ap.add_argument('--obstacle-safety-lag-init', type=float, default=0.01)
+    ap.add_argument('--lag-lr', type=float, default=6e-5,
+                    help='Lagrange multiplier learning rate η (lidar_crl: 6e-5).')
+    ap.add_argument('--aci-input', action='store_true',
+                    help='Enable ACI (Adaptive Conformal Inference): env runs DtACI, '
+                         'conformity scores augment the policy obs (12→17) AND form '
+                         'the human-safety intrusion cost. Use for BOTH stage-1 CRL '
+                         'guiding and stage-2 meta (the meta is distilled from ACI guiding).')
     args = ap.parse_args()
 
     # ---- Multi-GPU layout (data-parallel) ----
@@ -161,6 +181,15 @@ def main():
         potential_reward_weight = 1.0 if args.stage == 1 else 0.0
     else:
         potential_reward_weight = args.potential_reward_weight
+    dense_distance_weight = args.dense_distance_weight
+    if args.constrain_cost:
+        # CRL path: distance + safety enforced by cost constraints, NOT shaping
+        # (lidar_crl reward-from-0). Force all shaping off regardless of stage.
+        if potential_reward_weight != 0.0 or dense_distance_weight != 0.0:
+            print('[train][CRL] --constrain-cost: forcing potential/dense reward '
+                  'shaping to 0 (reward = terminal-only).')
+        potential_reward_weight = 0.0
+        dense_distance_weight = 0.0
     env_cfg = EnvConfig(
         stage=args.stage,
         max_human_num=args.max_human_num,
@@ -169,8 +198,10 @@ def main():
         max_steps=args.max_steps,
         fixed_pref_index=args.fixed_preference,
         potential_reward_weight=potential_reward_weight,
-        dense_distance_reward_weight=args.dense_distance_weight,
+        dense_distance_reward_weight=dense_distance_weight,
         collision_penalty=args.collision_penalty,
+        constrain_cost=args.constrain_cost,
+        aci_input=args.aci_input,
     )
     lidar_cfg = LidarConfig(n_rays=args.n_rays)
     ogm_cfg = OgmConfig()
@@ -244,7 +275,8 @@ def main():
                            predict_steps=env_cfg.predict_steps,
                            ogm_size=ogm_cfg.grid_size,
                            history=ogm_cfg.history_len)
-    model = ITMetaPolicy(action_dim=2, max_human_num=args.max_human_num)
+    model = ITMetaPolicy(action_dim=2, max_human_num=args.max_human_num,
+                         aci_input=args.aci_input)
     key = jax.random.PRNGKey(args.seed)
     key, k_init = jax.random.split(key)
     params = model.init(k_init, dummy)
@@ -295,6 +327,107 @@ def main():
     else:
         wandb.config.update({'stage': 1 if args.fixed_preference >= 0 else 0,
                               'guiding_policies': 0}, allow_val_change=True)
+
+    # ================= CRL / PPO-Lagrangian guiding training =================
+    # Stage-1 guiding via constrained RL (paper §3.1, lidar_crl). Single-device
+    # (run one guiding per GPU); self-contained loop + save, then early-return so
+    # the plain-PPO / meta path below is untouched.
+    if args.constrain_cost:
+        from training.ppo_crl import make_train_crl, CRLConfig
+        if n_devices != 1:
+            raise SystemExit('--constrain-cost requires a single GPU '
+                             '(launch one guiding policy per device).')
+        crl_cfg = CRLConfig(
+            cost_limits=(args.following_cost_limit, args.human_safety_cost_limit,
+                         args.obstacle_safety_cost_limit),
+            lag_inits=(args.following_lag_init, args.human_safety_lag_init,
+                       args.obstacle_safety_lag_init),
+            lag_lrs=(args.lag_lr, args.lag_lr, args.lag_lr),
+        )
+        print(f'[train][CRL] cost_limits(f/h/o)={crl_cfg.cost_limits} '
+              f'lag_inits={crl_cfg.lag_inits} lag_lr={args.lag_lr}')
+        wandb.config.update({'crl': True,
+                             'following_cost_limit': args.following_cost_limit,
+                             'cost_limits': list(crl_cfg.cost_limits)},
+                            allow_val_change=True)
+        # 3 cost critics, tree-stacked (leading axis C); only their value is used.
+        cps = []
+        for _i in range(crl_cfg.n_costs):
+            key, kc = jax.random.split(key)
+            cps.append(model.init(kc, dummy))
+        cost_params = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, 0), *cps)
+        train_crl, optimizer, cost_optimizer, lam_optimizer = make_train_crl(
+            env_reset_v, env_step_v, apply_fn, ppo_cfg, crl_cfg, axis_name=None)
+        train_step = jax.jit(train_crl, static_argnames=('n_updates',))
+        opt_state = optimizer.init(params)
+        cost_opt_state = cost_optimizer.init(cost_params)
+        lam = jnp.asarray(crl_cfg.lag_inits, jnp.float32)
+        lam_opt_state = lam_optimizer.init(lam)
+        key, k_reset = jax.random.split(key)
+        state, obs = env_reset_v(jax.random.split(k_reset, args.num_envs))
+
+        steps_per_update = args.num_envs * args.num_steps
+        total_updates = max(args.total_timesteps // steps_per_update, 1)
+        print(f'[train][CRL] {total_updates} updates × {steps_per_update} env steps')
+        print('[train][CRL] compiling first update...')
+        t0 = time.perf_counter()
+        key, k_warm = jax.random.split(key)
+        carry, hist = train_step(params, opt_state, cost_params, cost_opt_state,
+                                 lam, lam_opt_state, state, obs, k_warm, 1)
+        jax.block_until_ready(hist[0])
+        print(f'[train][CRL] first update + compile: {time.perf_counter()-t0:.1f}s')
+        (params, opt_state, cost_params, cost_opt_state, lam, lam_opt_state,
+         _ep, state, obs, _k) = carry
+
+        chunk = args.log_interval
+        log_rows = []
+        overall_t0 = time.perf_counter()
+        n_remaining = total_updates - 1
+        update_idx = 1
+        while n_remaining > 0:
+            this = min(chunk, n_remaining)
+            key, k_run = jax.random.split(key)
+            t_chunk = time.perf_counter()
+            carry, hist = train_step(params, opt_state, cost_params, cost_opt_state,
+                                     lam, lam_opt_state, state, obs, k_run, this)
+            (params, opt_state, cost_params, cost_opt_state, lam, lam_opt_state,
+             _ep, state, obs, _k) = carry
+            mean_reward, Jc, lam_h = hist
+            jax.block_until_ready(mean_reward)
+            dt = time.perf_counter() - t_chunk
+            sps = this * steps_per_update / dt
+            mr = float(mean_reward.mean())
+            Jc_l = [float(x) for x in Jc[-1]]
+            lam_l = [float(x) for x in lam_h[-1]]
+            print(f'[train][CRL] upd {update_idx:5d}-{update_idx+this-1:5d} | '
+                  f'rew={mr:+.3f} | Jc(f/h/o)={Jc_l[0]:.2f}/{Jc_l[1]:.2f}/{Jc_l[2]:.2f} '
+                  f'| λ={lam_l[0]:.4f}/{lam_l[1]:.4f}/{lam_l[2]:.4f} | {sps:.0f} sps {dt:.1f}s')
+            log_rows.append((update_idx, mr, Jc_l[0], lam_l[0], sps))
+            _safe_wandb_log({
+                'reward/mean': mr, 'crl/Jc_following': Jc_l[0],
+                'crl/Jc_human': Jc_l[1], 'crl/Jc_obstacle': Jc_l[2],
+                'crl/lam_following': lam_l[0], 'crl/lam_human': lam_l[1],
+                'crl/lam_obstacle': lam_l[2], 'perf/env_steps_per_sec': sps,
+                'update': update_idx + this - 1,
+                'env_steps': (update_idx + this - 1) * steps_per_update,
+            })
+            update_idx += this
+            n_remaining -= this
+        print(f'[train][CRL] ===== DONE ===== {time.perf_counter()-overall_t0:.1f}s '
+              f'| final λ(f/h/o)={lam_l[0]:.4f}/{lam_l[1]:.4f}/{lam_l[2]:.4f}')
+        with open(out_dir / 'params.pkl', 'wb') as f:
+            pickle.dump(jax.device_get(params), f)
+        import csv
+        with open(out_dir / 'log.csv', 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['update', 'mean_reward', 'Jc_following', 'lam_following', 'sps'])
+            w.writerows(log_rows)
+        print(f'[train][CRL] saved params → {out_dir / "params.pkl"}')
+        try:
+            wandb.finish()
+        except Exception as e:
+            print(f'[train][CRL] wandb.finish failed: {e}')
+        return
 
     # ---- Build pmap'd train_fn ----
     use_pmap = n_devices > 1

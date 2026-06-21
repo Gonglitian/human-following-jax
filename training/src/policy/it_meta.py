@@ -142,6 +142,10 @@ class ITMetaPolicy(nn.Module):
     """
     action_dim: int = 2
     max_human_num: int = 45
+    # ACI (Adaptive Conformal Inference): when True the human/target embeddings
+    # also consume the per-agent conformity scores (12→17), matching the original
+    # mm_transformer ``aci_input``. Requires the env to emit conformity_scores.
+    aci_input: bool = False
     feature_dim: int = 256
     # V13 audit Bug A: paper sets output_size = args.human_node_output_size = 256
     # (interaction_transformer.py:145, args.py:human_node_output_size default 256).
@@ -167,13 +171,18 @@ class ITMetaPolicy(nn.Module):
         robot_embed = nn.relu(robot_embed)
         robot_embed = nn.Dense(self.feature_dim, kernel_init=_ortho2, bias_init=_zeros)(robot_embed)
 
-        # human_embedding 12 → 128 → 256
-        human_embed = nn.Dense(128, kernel_init=_ortho2, bias_init=_zeros)(obs['spatial_edges'])
+        # human_embedding 12 (→17 w/ ACI conformity) → 128 → 256
+        human_in = obs['spatial_edges']
+        target_in = obs['target_human_traj']
+        if self.aci_input:
+            human_in = jnp.concatenate([human_in, obs['conformity_scores']], axis=-1)   # (B,M,17)
+            target_in = jnp.concatenate([target_in, obs['target_conformity']], axis=-1)  # (B,17)
+        human_embed = nn.Dense(128, kernel_init=_ortho2, bias_init=_zeros)(human_in)
         human_embed = nn.relu(human_embed)
         human_embed = nn.Dense(self.feature_dim, kernel_init=_ortho2, bias_init=_zeros)(human_embed)
 
-        # target_embedding 12 → 128 → 256
-        target_embed = nn.Dense(128, kernel_init=_ortho2, bias_init=_zeros)(obs['target_human_traj'])
+        # target_embedding 12 (→17 w/ ACI conformity) → 128 → 256
+        target_embed = nn.Dense(128, kernel_init=_ortho2, bias_init=_zeros)(target_in)
         target_embed = nn.relu(target_embed)
         target_embed = nn.Dense(self.feature_dim, kernel_init=_ortho2, bias_init=_zeros)(target_embed)
         target_embed = target_embed[:, None, :]  # (B, 1, 256)
@@ -246,4 +255,6 @@ def make_dummy_obs(B=1, max_human_num=45, predict_steps=5, ogm_size=50, history=
         'target_human_traj': jnp.zeros((B, 2 * (predict_steps + 1))),
         'local_ogm': jnp.zeros((B, history, ogm_size, ogm_size), dtype=jnp.int8),
         'following_preference': jnp.zeros((B, 1, 1)),
+        'conformity_scores': jnp.zeros((B, max_human_num, 5)),   # ACI per-human (aci_input)
+        'target_conformity': jnp.zeros((B, 5)),                   # ACI per-target
     }

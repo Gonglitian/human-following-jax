@@ -34,6 +34,7 @@ from .lidar import (
     rasterize_filtered_ogm, make_angles,
 )
 from .human_dynamics import HumanConfig  # kept for back-compat (HumanConfig still has radius/desired_speed used by callers)
+from . import aci as _aci
 from .jax_orca import OrcaConfig, apply_orca
 from .jax_polygons import (
     V_MAX,
@@ -107,6 +108,19 @@ class EnvConfig(NamedTuple):
     # |Δd| = 4 m; compare collision_penalty=-20 (one-shot), discomfort
     # ~-0.2/step → dense distance dominant but not overwhelming.
     dense_distance_reward_weight: float = 0.0
+
+    # ==== CRL / PPO-Lagrangian (paper §3.1, lidar_crl branch) ====
+    # When True, env_step emits 3 per-step costs in info AND the reward becomes
+    # terminal-only (success/collision); following distance + safety are then
+    # enforced by the cost constraints, not by reward shaping. Used for stage-1
+    # guiding training under PPO-Lagrangian. (Leave False for plain-PPO / meta.)
+    constrain_cost: bool = False
+    personal_distance: float = 0.6                # d_comfort for following cost (lidar_crl: 0.6)
+    following_cost_k: float = 0.05                 # k in C_following = k·(d - d_comfort) (lidar_crl: 0.05)
+    # ACI (Adaptive Conformal Inference, lidar_crl dt_aci): when True, env_step
+    # runs DtACI per agent, emits conformity scores in obs (aci_input) AND replaces
+    # the human-safety cost with the conformal intrusion cost. Needs constrain_cost.
+    aci_input: bool = False
 
 
 # Legacy fabricated quantization (kept for back-compat tests).
@@ -215,6 +229,26 @@ class EnvState(NamedTuple):
     # Φ(s) = -|target_dist - desired_dist|. When cfg.potential_reward_weight
     # is 0 this is read but its contribution to reward is zero.
     prev_potential: jax.Array    # scalar
+    # ---- ACI (DtACI conformal) state, agents = [target] + M humans = (M+1) ----
+    # index 0 = target, 1..M = humans. See env/aci.py. Always present (fixed
+    # shape); only evolved/consumed when cfg.aci_input is True.
+    aci_ep: jax.Array            # (M+1, ACI_H, ACI_E) expert predictions
+    aci_ew: jax.Array            # (M+1, ACI_H, ACI_E) expert weights
+    aci_ce: jax.Array            # (M+1, ACI_H) int — current expert
+    aci_hist_pos: jax.Array      # (M+1, ACI_H, 2) — last ACI_H agent positions
+    aci_hist_vel: jax.Array      # (M+1, ACI_H, 2) — last ACI_H agent velocities
+
+
+def _aci_init_fields(target_xy, human_xy, max_human_num):
+    """Initial ACI state for the (M+1) agents (index 0 = target, 1..M = humans).
+    History buffers are seeded with the spawn position (vel 0); per-horizon
+    validity gates early-step updates until enough history accrues."""
+    A = max_human_num + 1
+    ep, ew, ce = _aci.aci_init(A)
+    all_xy = jnp.concatenate([target_xy[None, :], human_xy], axis=0)          # (A,2)
+    hist_pos = jnp.broadcast_to(all_xy[:, None, :], (A, _aci.ACI_H, 2)).astype(jnp.float32)
+    hist_vel = jnp.zeros((A, _aci.ACI_H, 2), jnp.float32)
+    return dict(aci_ep=ep, aci_ew=ew, aci_ce=ce, aci_hist_pos=hist_pos, aci_hist_vel=hist_vel)
 
 
 # ----- Polygon helpers --------------------------------------------------------
@@ -471,6 +505,7 @@ def env_reset(key: jax.Array, cfg: EnvConfig,
         step_count=jnp.array(0),
         key=k_state,
         prev_potential=initial_prev_potential,
+        **_aci_init_fields(target_xy, h_xys, cfg.max_human_num),
     )
     obs = build_obs(state, cfg, lidar_cfg, ogm_cfg)
     return state, obs
@@ -695,6 +730,17 @@ def build_obs(state: EnvState, cfg: EnvConfig,
     pref = (state.preference_distance - 2.25) / 0.375
     following_pref = jnp.asarray(pref, dtype=jnp.float32)[None, None]
 
+    # ACI conformity scores (aci_input): per-human (sorted like spatial_edges,
+    # masked for invisible) + per-target. Consumed by the policy when aci_input.
+    if cfg.aci_input:
+        conf_all = _aci.aci_conformity(state.aci_ep, state.aci_ce)       # (M+1, H)
+        target_conformity = conf_all[0]                                  # (H,)
+        human_conf_sorted = conf_all[1:][order]                          # align w/ spatial_edges
+        conformity_scores = jnp.where(visible_sorted[:, None], human_conf_sorted, 0.0)
+    else:
+        conformity_scores = jnp.zeros((cfg.max_human_num, _aci.ACI_H), jnp.float32)
+        target_conformity = jnp.zeros((_aci.ACI_H,), jnp.float32)
+
     return {
         'robot_node': robot_node,
         'temporal_edges': temporal_edges,
@@ -703,6 +749,8 @@ def build_obs(state: EnvState, cfg: EnvConfig,
         'target_human_traj': target_traj,
         'local_ogm': local_ogm,
         'following_preference': following_pref,
+        'conformity_scores': conformity_scores,
+        'target_conformity': target_conformity,
     }
 
 
@@ -917,8 +965,26 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     # distance. Differential potential alone is zero in that case.
     reward_distance = -cfg.dense_distance_reward_weight * jnp.abs(target_dist - desired_dist)
 
-    reward = (reward_terminal + reward_discomfort_h + reward_discomfort_o
-              + reward_future + reward_potential + reward_distance)
+    # ==== CRL / PPO-Lagrangian costs (paper §3.1, lidar_crl crowd_sim_train.py) ====
+    # following (distance) cost: C^f = k·(d - d_comfort) if d > d_comfort else 0.
+    cost_following = jnp.where(
+        target_dist > cfg.personal_distance,
+        (target_dist - cfg.personal_distance) * cfg.following_cost_k,
+        0.0)
+    # obstacle-safety cost = -(obstacle discomfort) → positive when too close
+    # (lidar_crl: obstacle_safety_cost = -(obstacle_dmin - disc)*factor*dt).
+    cost_obstacle = -reward_discomfort_o
+    # human-safety cost: Phase-A placeholder = -(human discomfort). Phase-B
+    # replaces/augments this with the conformal ACI cost (dt_aci) in the training
+    # loop (lidar_crl: env sets human_safety_cost=0, ACI adds it in train.py).
+    cost_human = -reward_discomfort_h
+
+    if cfg.constrain_cost:
+        # CRL path: terminal-only reward; distance + safety handled by costs.
+        reward = reward_terminal
+    else:
+        reward = (reward_terminal + reward_discomfort_h + reward_discomfort_o
+                  + reward_future + reward_potential + reward_distance)
     done = collision | timeout
 
     # ==========================================================================
@@ -989,6 +1055,33 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
     new_recent_xy = state.target_recent_xy.at[state.target_recent_idx].set(new_target_xy)
     new_recent_idx = (state.target_recent_idx + 1) % 12
 
+    # ---- ACI (DtACI conformal) update on POST-step agent positions ----
+    # Agents = [target] + M humans. β = ‖new pos − const-vel prediction from the
+    # history (i+1) steps ago‖; update each horizon's DtACI; the conformal
+    # intrusion cost replaces the human-safety cost when aci_input is on.
+    if cfg.aci_input:
+        aci_cur_pos = jnp.concatenate([new_target_xy[None, :], new_h_xy], axis=0)      # (A,2)
+        aci_cur_vel = jnp.concatenate([new_target_vel[None, :], new_h_vel], axis=0)    # (A,2)
+        aci_agent_valid = jnp.concatenate([jnp.array([True]), state.human_valid])      # (A,)
+        beta = _aci.aci_beta(aci_cur_pos, state.aci_hist_pos, state.aci_hist_vel, dt)  # (A,H)
+        horizon_ok = state.step_count >= (jnp.arange(_aci.ACI_H) + 1)                  # (H,)
+        aci_valid = aci_agent_valid[:, None] & horizon_ok[None, :]                     # (A,H)
+        k_aci = jax.random.fold_in(k_humans, 0xAC1)
+        new_aci_ep, new_aci_ew, new_aci_ce = _aci.aci_update(
+            state.aci_ep, state.aci_ew, state.aci_ce, beta, aci_valid, k_aci)
+        new_aci_hist_pos, new_aci_hist_vel = _aci.aci_hist_push(
+            state.aci_hist_pos, state.aci_hist_vel, aci_cur_pos, aci_cur_vel)
+        aci_conf = _aci.aci_conformity(new_aci_ep, new_aci_ce)                         # (A,H)
+        r_agents = jnp.concatenate([jnp.asarray([r_target], dtype=state.human_radius_arr.dtype),
+                                    state.human_radius_arr])                           # (A,)
+        cost_human = _aci.aci_intrusion_cost(
+            aci_conf, aci_cur_pos, aci_cur_vel, new_robot_xy, r_agents,
+            r_robot, aci_agent_valid, dt, cfg.discomfort_penalty_factor)
+    else:
+        new_aci_ep, new_aci_ew, new_aci_ce = state.aci_ep, state.aci_ew, state.aci_ce
+        new_aci_hist_pos, new_aci_hist_vel = state.aci_hist_pos, state.aci_hist_vel
+        # cost_human keeps the discomfort placeholder from the reward block.
+
     new_state = state._replace(
         robot_xy=new_robot_xy,
         robot_vel=new_robot_vel,
@@ -1005,6 +1098,11 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
         step_count=state.step_count + 1,
         key=k_humans,
         prev_potential=potential_cur,
+        aci_ep=new_aci_ep,
+        aci_ew=new_aci_ew,
+        aci_ce=new_aci_ce,
+        aci_hist_pos=new_aci_hist_pos,
+        aci_hist_vel=new_aci_hist_vel,
     )
 
     info = {
@@ -1019,6 +1117,11 @@ def env_step(key: jax.Array, state: EnvState, action: jax.Array, cfg: EnvConfig,
         'target_lost': target_lost,
         'timeout': timeout,
         'collision': collision,
+        # CRL / PPO-Lagrangian per-step costs (paper §3.1). Always present (0-ish
+        # when constrain_cost is off; consumers only read them under CRL).
+        'cost_following': cost_following,
+        'cost_obstacle': cost_obstacle,
+        'cost_human': cost_human,
     }
     obs = build_obs(new_state, cfg, lidar_cfg, ogm_cfg)
     return new_state, obs, reward, done, info
